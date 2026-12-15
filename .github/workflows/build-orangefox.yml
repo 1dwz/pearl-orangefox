@@ -36,9 +36,14 @@ on:
         required: false
         default: ''
       use_ccache:
-        description: '启用 ccache（带自测，失败自动退回；默认 true）'
+        # ⚠ AOSP16 的 ninja 动作跑在 sbox 沙箱里，$HOME/.ccache 在沙箱内是只读的：
+        #   ccache: error: Failed to create temporary file for
+        #   /home/runner/.ccache/tmp/tmp.cpp_stdout.xxx: Read-only file system
+        # 自测（在沙箱外编译一个 .c）根本发现不了，run #49655392975 就是这么在
+        # 编译 30881 个目标的第 150 个上炸掉的。所以默认关闭。
+        description: '启用 ccache（AOSP16 sbox 下 $HOME/.ccache 只读，默认关闭）'
         required: false
-        default: 'true'
+        default: 'false'
       build_target:
         description: 'Build target without the trailing "image": vendorboot / recovery / boot'
         required: false
