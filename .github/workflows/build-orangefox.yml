@@ -132,28 +132,16 @@ jobs:
           git config --global user.email "builder@local"
           repo init --depth=1 -u "${{ github.event.inputs.manifest_url }}" -b "${{ github.event.inputs.manifest_branch }}"
           ls .repo/manifests/
-          # 裁剪清单的踩坑记录（都是 CI 实证，不是猜的）：
-          #  ✗ test/app_compat/csuite：定义模块类型 csuite_test，frameworks/base、art 都在用
-          #      -> run #49615061147: unrecognized module type "csuite_test"
-          #  ✗ test/vts：定义 COMPATIBILITY_TESTCASES_OUT_vts / _tvts，
-          #      build/make/core/main.mk:709 会把 host 共享库摊到那个目录；
-          #      变量空了以后 target 变成 "/lib/libbase.so"
-          #      -> run #49624228833: writing to readonly directory: "/lib/libbase.so"
-          #  ✓ 其余（cts / tradefed / loganalysis / netsim / …）确认可以删。
+          # trim 只留 cts：cts 不在 build/make/core/main.mk 的 suite 摊平列表里，最安全。
+          # 其它测试项目都被兼容性套件机制反向引用，删了会在 kati 末尾炸（均实测）：
+          #   test/app_compat/csuite -> 定义模块类型 csuite_test（frameworks/base、art 在用）
+          #   test/vts              -> 定义 COMPATIBILITY_TESTCASES_OUT_vts/_tvts（main.mk:709）
+          #   tools/tradefederation -> main.mk:1976 dist-write-file 需要 tradefed 模块
           mkdir -p .repo/local_manifests
           cat > .repo/local_manifests/trim.xml <<'EOF'
           <?xml version="1.0" encoding="UTF-8"?>
           <manifest>
             <remove-project path="cts" />
-            <remove-project path="test/suite_harness" />
-            <remove-project path="test/dittosuite" />
-            <remove-project path="tools/tradefederation/core" />
-            <remove-project path="tools/tradefederation/contrib" />
-            <remove-project path="tools/loganalysis" />
-            <remove-project path="tools/netsim" />
-            <remove-project path="tools/test/mobly_snippets" />
-            <remove-project path="tools/deviceinfra/prebuilts" />
-            <remove-project path="tools/content_addressed_storage/prebuilts" />
           </manifest>
           EOF
           echo "--- trimmed projects: $(grep -c remove-project .repo/local_manifests/trim.xml)"
@@ -220,8 +208,8 @@ jobs:
         uses: pierotofy/set-swap-space@master
         with:
           # 12GB 时 soong_build 把 swap 打满（12.2/12.3GB）后 runner 被 OOM 杀（见 run #49608648755）；
-          # 16GB RAM + 24GB swap = 40GB，足够容纳全量树分析期 ~27GB 的峰值
-          swap-size-gb: 24
+          # 16GB RAM + 28GB swap = 44GB，足够容纳全量树分析期 ~27GB 的峰值
+          swap-size-gb: 28
 
       - name: Disable foreign vendorsetup.sh (envsetup 会 source 它们)
         run: |
@@ -297,7 +285,7 @@ jobs:
           # ⚠ AOSP16 全量树的 soong_build 分析阶段是内存怪兽：实测峰值 ~27GB
           #   （15GB RAM + 12GB swap 全满，然后 runner 被 OOM 杀掉，exit 143）。
           #   GOMEMLIMIT=10GiB 实测压不住（live heap 就 >10GB，只是徒增 GC，run #49608648755），
-          #   所以改成：swap 加到 24GB（16GB RAM + 24GB swap = 40GB 上限）+ 编译并发拉满 nproc。
+          #   所以改成：swap 加到 24GB（16GB RAM + 28GB swap = 44GB 上限）+ 编译并发拉满 nproc。
           sudo modprobe zram 2>&1 | head -2 || true
           if [ -e /dev/zram0 ]; then
             echo 4G | sudo tee /sys/block/zram0/disksize >/dev/null 2>&1 || true
