@@ -132,17 +132,19 @@ jobs:
           git config --global user.email "builder@local"
           repo init --depth=1 -u "${{ github.event.inputs.manifest_url }}" -b "${{ github.event.inputs.manifest_branch }}"
           ls .repo/manifests/
-          # 砍掉对 recovery 构建毫无用处的测试套件：cts / vts / tradefed 是纯叶子。
-          # ⚠ 不能删 test/app_compat/csuite：它定义了模块类型 csuite_test，
-          #   frameworks/base 和 art 的 Android.bp 都在用它（run #49615061147 实测：
-          #   unrecognized module type "csuite_test"）。tools/platform-compat 也保留。
+          # 裁剪清单的踩坑记录（都是 CI 实证，不是猜的）：
+          #  ✗ test/app_compat/csuite：定义模块类型 csuite_test，frameworks/base、art 都在用
+          #      -> run #49615061147: unrecognized module type "csuite_test"
+          #  ✗ test/vts：定义 COMPATIBILITY_TESTCASES_OUT_vts / _tvts，
+          #      build/make/core/main.mk:709 会把 host 共享库摊到那个目录；
+          #      变量空了以后 target 变成 "/lib/libbase.so"
+          #      -> run #49624228833: writing to readonly directory: "/lib/libbase.so"
+          #  ✓ 其余（cts / tradefed / loganalysis / netsim / …）确认可以删。
           mkdir -p .repo/local_manifests
           cat > .repo/local_manifests/trim.xml <<'EOF'
           <?xml version="1.0" encoding="UTF-8"?>
           <manifest>
             <remove-project path="cts" />
-            <remove-project path="test/vts" />
-            <remove-project path="test/vts-testcase/hal" />
             <remove-project path="test/suite_harness" />
             <remove-project path="test/dittosuite" />
             <remove-project path="tools/tradefederation/core" />
