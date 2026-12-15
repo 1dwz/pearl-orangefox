@@ -72,6 +72,23 @@ jobs:
       - name: Free space report
         run: df -h /
 
+      - name: ccache setup
+        run: |
+          sudo apt-get install -y ccache >/dev/null
+          ccache --version | head -1
+          echo "CCACHE_DIR=$HOME/.ccache" >> $GITHUB_ENV
+          echo "CCACHE_COMPRESS=true" >> $GITHUB_ENV
+          echo "CCACHE_COMPRESSLEVEL=6" >> $GITHUB_ENV
+          echo "CCACHE_MAXSIZE=5G" >> $GITHUB_ENV
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ runner.os }}-${{ github.event.inputs.manifest_branch }}-${{ github.event.inputs.device_tree_branch }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ runner.os }}-${{ github.event.inputs.manifest_branch }}-${{ github.event.inputs.device_tree_branch }}-
+            ccache-${{ runner.os }}-${{ github.event.inputs.manifest_branch }}-
       - name: Initialize repo
         id: pwd
         run: |
@@ -84,7 +101,7 @@ jobs:
 
       - name: Repo sync
         run: |
-          repo sync -j$(nproc --all) --force-sync --no-clone-bundle --no-tags
+          repo sync -j$(nproc --all) --force-sync --no-tags --optimized-fetch
         working-directory: ${{ steps.pwd.outputs.workspace-folder }}
 
       - name: Clone device tree
@@ -124,6 +141,10 @@ jobs:
         run: |
           set +e
           set -o pipefail
+          export USE_CCACHE=1
+          export CCACHE_EXEC=/usr/bin/ccache
+          ccache -z >/dev/null 2>&1 || true
+          ccache -s | head -6 || true
           DEV=${{ github.event.inputs.device_name }}
           source build/envsetup.sh; echo "envsetup rc=$?"
           export ALLOW_MISSING_DEPENDENCIES=true
@@ -141,6 +162,8 @@ jobs:
           IMG=$(find out/target/product/$DEV -maxdepth 1 -name '*.img' -size +1M 2>/dev/null | head -1)
           if [ -z "$IMG" ]; then echo "FAIL: 没有产出任何 >1MB 的 img"; exit 1; fi
           echo "PRODUCED: $IMG ($(stat -c %s "$IMG") bytes)"
+          echo "=== ccache 命中率 ==="
+          ccache -s | head -12 || true
         working-directory: ${{ steps.pwd.outputs.workspace-folder }}
 
       - name: Verify fixes landed
