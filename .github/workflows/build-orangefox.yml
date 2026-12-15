@@ -1,0 +1,155 @@
+name: build-orangefox
+
+on:
+  workflow_dispatch:
+    inputs:
+      manifest_url:
+        description: 'OrangeFox manifest URL'
+        required: false
+        default: 'https://gitlab.com/OrangeFox/Manifest.git'
+      manifest_branch:
+        description: 'Manifest branch (OrangeFox 现在只有 fox_16.0)'
+        required: false
+        default: 'fox_16.0'
+      device_tree_url:
+        description: 'Device tree repo'
+        required: false
+        default: 'https://github.com/mytiantian001/android_device_xiaomi_pearl_twrp'
+      device_tree_branch:
+        description: 'Device tree branch'
+        required: false
+        default: 'a16-OS3'
+      device_path:
+        description: 'Device path'
+        required: false
+        default: 'device/xiaomi/pearl'
+      device_name:
+        description: 'Device codename'
+        required: false
+        default: 'pearl'
+      makefile_name:
+        description: 'Lunch makefile name (设备树里注册的是 twrp_pearl；OrangeFox 只是换了 vendor/twrp 的实现)'
+        required: false
+        default: 'twrp_pearl'
+      build_target:
+        description: 'Build target without the trailing "image": vendorboot / recovery / boot'
+        required: false
+        default: 'vendorboot'
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cleanup runner disk
+        uses: rokibhasansagar/slimhub_actions@main
+
+      - name: Prepare the environment
+        run: |
+          sudo apt update
+          DEBIAN_FRONTEND=noninteractive sudo apt install -yq \
+            gperf gcc-multilib g++-multilib libc6-dev lib32ncurses-dev x11proto-core-dev libx11-dev \
+            tree lib32z-dev libgl1-mesa-dev libxml2-utils xsltproc bc ccache lib32readline-dev \
+            lib32z1-dev liblz4-tool libncurses-dev libsdl1.2-dev build-essential libgtk-3-dev \
+            libglu1-mesa-dev freeglut3-dev git libxml2 lzop pngcrush schedtool squashfs-tools \
+            imagemagick libbz2-dev lzma ncftp qemu-user-static python3 python-is-python3 tar rsync
+
+      - name: Install OpenJDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+
+      - name: Install repo
+        run: |
+          mkdir ~/bin
+          curl -s https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
+          chmod a+x ~/bin/repo
+          sudo ln -sf ~/bin/repo /usr/bin/repo
+
+      - name: Free space report
+        run: df -h /
+
+      - name: Initialize repo
+        id: pwd
+        run: |
+          mkdir workspace && cd workspace
+          echo "workspace-folder=$(pwd)" >> $GITHUB_OUTPUT
+          git config --global user.name "builder"
+          git config --global user.email "builder@local"
+          repo init --depth=1 -u "${{ github.event.inputs.manifest_url }}" -b "${{ github.event.inputs.manifest_branch }}"
+          cat .repo/manifests/default.xml | head -40
+
+      - name: Repo sync
+        run: |
+          repo sync -j$(nproc --all) --force-sync --no-clone-bundle --no-tags
+        working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+
+      - name: Clone device tree
+        run: |
+          git clone --depth=1 "${{ github.event.inputs.device_tree_url }}" -b "${{ github.event.inputs.device_tree_branch }}" "./${{ github.event.inputs.device_path }}"
+          ls -la "./${{ github.event.inputs.device_path }}"
+        working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+
+      - name: Apply pearl fixes (keys exclusion + arec + fox product registration)
+        run: |
+          bash "${GITHUB_WORKSPACE}/fixes/pearl-fix.sh" \
+            "${{ github.event.inputs.device_path }}" \
+            "${GITHUB_WORKSPACE}" \
+            "${{ github.event.inputs.makefile_name }}"
+        working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+
+      - name: Set swap space
+        uses: pierotofy/set-swap-space@master
+        with:
+          swap-size-gb: 12
+
+      - name: Build
+        id: build
+        run: |
+          set -o pipefail
+          source build/envsetup.sh
+          export ALLOW_MISSING_DEPENDENCIES=true
+          export LC_ALL=C
+          lunch ${{ github.event.inputs.makefile_name }}-eng
+          echo "=== Phase 1: make all modules ==="
+          make -j$(nproc --all) 2>&1 | tee build.log | tail -80
+          echo "=== Phase 2: build image ==="
+          make ${{ github.event.inputs.build_target }}image -j$(nproc --all) 2>&1 | tee -a build.log | tail -60
+          echo "=== Phase 3: outputs ==="
+          find out/target/product/${{ github.event.inputs.device_name }} -maxdepth 2 \( -name '*.img' -o -name '*.zip' \) 2>/dev/null | sort
+        working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+
+      - name: Verify fixes landed
+        if: ${{ always() }}
+        run: |
+          OUT=out/target/product/${{ github.event.inputs.device_name }}
+          for d in $OUT/recovery/root $OUT/root; do
+            [ -d "$d" ] || continue
+            for f in arec pair-backup.sh pair-restore.sh crypt-diag.sh; do
+              [ -f "$d/system/bin/$f" ] && echo "OK   $d/system/bin/$f" || echo "MISS $d/system/bin/$f"
+            done
+          done
+          grep -n 'TW_BACKUP_EXCLUSIONS' ${{ github.event.inputs.device_path }}/BoardConfig.mk || true
+          grep -n 'PRODUCT_MAKEFILES' ${{ github.event.inputs.device_path }}/AndroidProducts.mk || true
+        working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+
+      - name: Upload logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: of-build-logs
+          path: workspace/build.log
+          if-no-files-found: warn
+
+      - name: Upload images
+        if: ${{ steps.build.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: orangefox-images
+          path: |
+            workspace/out/target/product/${{ github.event.inputs.device_name }}/*.img
+            workspace/out/target/product/${{ github.event.inputs.device_name }}/*.zip
+          if-no-files-found: warn
