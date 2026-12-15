@@ -75,8 +75,15 @@ jobs:
           done
           echo "need to install:${NEED:-（无，跳过 apt）}"
           if [ -n "$NEED" ]; then
-            sudo apt-get update -qq -o Acquire::Retries=3
-            DEBIAN_FRONTEND=noninteractive sudo apt-get install -yq --no-install-recommends $NEED
+            # apt-get update 实测在 runner 网络抖动时会卡 12-27 分钟（run #18 / #49620722045），
+            # 用 timeout 硬性封顶：失败也继续，因为镜像里 apt lists 通常还在，
+            # 真缺 host 工具会在 make 阶段以明确报错暴露（ALLOW_MISSING_DEPENDENCIES 兜底）。
+            timeout 90 sudo apt-get update -qq -o Acquire::Retries=1 \
+              -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 \
+              || echo "WARN: apt-get update 超时/失败，改用现有索引"
+            DEBIAN_FRONTEND=noninteractive timeout 300 \
+              sudo apt-get install -yq --no-install-recommends $NEED \
+              || echo "WARN: apt-get install 未完成，继续构建"
           fi
           bc --version | head -1
 
