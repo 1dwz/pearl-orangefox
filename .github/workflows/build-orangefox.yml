@@ -193,10 +193,15 @@ jobs:
         id: build
         # 故意不用 bash -e：envsetup/lunch 里的第三方 vendorsetup.sh 会 exit 1，
         # 让它带崩整步没有任何诊断价值。产物是否存在才是唯一判据。
+        #
+        # continue-on-error：上一轮 make 在 13 分钟后被 SIGTERM 掉（exit 143），
+        # 一旦本步失败，后面的 always() 诊断/上传步骤全被跳过，build.log 也就丢了。
+        # 所以这里不 fail 作业，由下一步判定产物。
+        continue-on-error: true
         shell: bash
         run: |
           set +e
-          set -o pipefail
+          letf() { echo "[$(date -u +%H:%M:%S)] $*"; }
           # ccache 实测在 runner 上会报 "Failed to create directory ~/.ccache/tmp: Read-only file system"
           # 导致 0% 就失败（run #17）。默认关闭，需要时用 inputs.use_ccache=true 显式开启。
           if [ "${{ github.event.inputs.use_ccache }}" = "true" ]; then
@@ -210,17 +215,18 @@ jobs:
           MK=${{ github.event.inputs.makefile_name }}
           REL="${{ github.event.inputs.release_config }}"
           [ -z "$REL" ] && REL="${RELEASE_CONFIG}"
-          echo "release config = $REL"
-          source build/envsetup.sh; echo "envsetup rc=$?"
+          letf "release config = $REL"
+          source build/envsetup.sh; letf "envsetup rc=$?"
           export ALLOW_MISSING_DEPENDENCIES=true
           export LC_ALL=C
           # AOSP 16 / OrangeFox 16.0 只接受 <product>-<release>-<variant>，
           # 且 release 必须是真实的 release config 名（不是 trunk_staging）。
           LUNCHED=0
           for v in userdebug eng user; do
-            echo "--- try lunch $MK $REL $v"
-            if lunch "$MK" "$REL" "$v"; then echo "LUNCHED $MK $REL $v"; LUNCHED=1; break; fi
+            letf "--- try lunch $MK $REL $v"
+            if lunch "$MK" "$REL" "$v" > lunch.log 2>&1; then lname="LUNCHED $MK $REL $v"; LUNCHED=1; break; fi
           done
+          tail -40 lunch.log 2>/dev/null
           if [ "$LUNCHED" != "1" ]; then
             echo "FAIL: 所有 lunch 组合都失败；诊断信息："
             echo "--- AndroidProducts.mk:"; cat ${{ github.event.inputs.device_path }}/AndroidProducts.mk || true
@@ -228,21 +234,46 @@ jobs:
             echo "--- release-config 输出:"; tail -40 out/release-config.out 2>/dev/null || true
             exit 1
           fi
-          echo "TARGET_PRODUCT=$(get_build_var TARGET_PRODUCT)"
-          echo "TARGET_RELEASE=$(get_build_var TARGET_RELEASE)"
-          echo "TARGET_BUILD_VARIANT=$(get_build_var TARGET_BUILD_VARIANT)"
-          echo "=== 单次构建镜像 ==="
-          make -j$(nproc --all) ${{ github.event.inputs.build_target }}image 2>&1 | tee build.log | tail -150
-          echo "make_img rc=${PIPESTATUS[0]}"
+          echo "$lname"
+          letf "TARGET_PRODUCT=$(get_build_var TARGET_PRODUCT) VARIANT=$(get_build_var TARGET_BUILD_VARIANT)"
+
+          # Ubuntu 22.04 的 systemd-oomd 会在内存压力下直接 SIGTERM 整个 cgroup，
+          # 表现就是 "Process completed with exit code 143" 且 make 一行输出都没有。
+          sudo systemctl stop systemd-oomd systemd-oomd.socket 2>/dev/null || true
+          sudo systemctl mask systemd-oomd systemd-oomd.socket 2>/dev/null || true
+
+          echo "=== 构建镜像（后台跑 + 每分钟打印内存/进度心跳）==="
+          make -j$(nproc --all) ${{ github.event.inputs.build_target }}image > build.log 2>&1 &
+          MPID=$!
+          while kill -0 $MPID 2>/dev/null; do
+            sleep 30
+            kill -0 $MPID 2>/dev/null || break
+            letf "mem $(free -m | awk '/^Mem:/{print $3"M/"$2"M"}') swap $(free -m | awk '/^Swap:/{print $3"M/"$2"M"}') | log $(wc -l < build.log) 行"
+            letf "  > $(tail -1 build.log | cut -c1-160)"
+          done
+          wait $MPID; RC=$?
+          letf "make rc=$RC"
+          echo "=== build.log 尾部 ==="
+          tail -150 build.log
           echo "=== Phase 3: outputs ==="
           find out/target/product/$DEV -maxdepth 2 \( -name '*.img' -o -name '*.zip' \) 2>/dev/null | sort
-          # 唯一判据：镜像真的存在，且不是 0 字节
           IMG=$(find out/target/product/$DEV -maxdepth 1 -name '*.img' -size +1M 2>/dev/null | head -1)
           if [ -z "$IMG" ]; then echo "FAIL: 没有产出任何 >1MB 的 img"; exit 1; fi
           echo "PRODUCED: $IMG ($(stat -c %s "$IMG") bytes)"
-          echo "=== ccache 命中率 ==="
           ccache -s | head -12 || true
           df -h /
+        working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+
+      - name: Diagnose build environment
+        if: ${{ always() }}
+        # 只读诊断：为什么 make 会被 SIGTERM（143）掉
+        run: |
+          echo "=== free"; free -m || true
+          echo "=== df"; df -h / || true
+          echo "=== kernel OOM / kill 记录"
+          sudo dmesg 2>/dev/null | grep -iE 'oom|killed process|out of memory' | tail -20 || echo "(dmesg 无记录)"
+          sudo journalctl -k --no-pager 2>/dev/null | grep -iE 'oom|killed process' | tail -20 || true
+          echo "=== swap"; swapon --show || true
         working-directory: ${{ steps.pwd.outputs.workspace-folder }}
 
       - name: Verify fixes landed
@@ -259,12 +290,27 @@ jobs:
           grep -n 'PRODUCT_MAKEFILES\|COMMON_LUNCH' ${{ github.event.inputs.device_path }}/AndroidProducts.mk || true
         working-directory: ${{ steps.pwd.outputs.workspace-folder }}
 
+      - name: Verify image structure (gate)
+        if: ${{ always() }}
+        # 真正的判据：刷机前先在 PC/CI 上把 vendor_boot.img 解开，确认里面有 recovery。
+        run: |
+          IMG=out/target/product/${{ github.event.inputs.device_name }}/vendor_boot.img
+          if [ ! -f "$IMG" ]; then
+            echo "FAIL: 没有 $IMG"
+            ls -la out/target/product/${{ github.event.inputs.device_name }}/ 2>/dev/null || true
+            exit 1
+          fi
+          python3 "${GITHUB_WORKSPACE}/scripts/verify-vendor-boot.py" "$IMG"
+        working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+
       - name: Upload logs
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
           name: of-build-logs
-          path: workspace/build.log
+          path: |
+            workspace/build.log
+            workspace/lunch.log
           if-no-files-found: warn
 
       - name: Upload images
