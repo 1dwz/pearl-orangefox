@@ -125,9 +125,10 @@ jobs:
           git config --global user.email "builder@local"
           repo init --depth=1 -u "${{ github.event.inputs.manifest_url }}" -b "${{ github.event.inputs.manifest_branch }}"
           ls .repo/manifests/
-          # 砍掉对 recovery 构建毫无用处的测试套件：cts / vts / tradefed 是纯叶子，
-          # 没有任何其他项目的 Android.bp 依赖它们。省 sync 流量，也少数千个模块 →
-          # soong_build 分析阶段（内存怪兽）直接降压。
+          # 砍掉对 recovery 构建毫无用处的测试套件：cts / vts / tradefed 是纯叶子。
+          # ⚠ 不能删 test/app_compat/csuite：它定义了模块类型 csuite_test，
+          #   frameworks/base 和 art 的 Android.bp 都在用它（run #49615061147 实测：
+          #   unrecognized module type "csuite_test"）。tools/platform-compat 也保留。
           mkdir -p .repo/local_manifests
           cat > .repo/local_manifests/trim.xml <<'EOF'
           <?xml version="1.0" encoding="UTF-8"?>
@@ -136,9 +137,7 @@ jobs:
             <remove-project path="test/vts" />
             <remove-project path="test/vts-testcase/hal" />
             <remove-project path="test/suite_harness" />
-            <remove-project path="test/app_compat/csuite" />
             <remove-project path="test/dittosuite" />
-            <remove-project path="test/robolectric-extensions" />
             <remove-project path="tools/tradefederation/core" />
             <remove-project path="tools/tradefederation/contrib" />
             <remove-project path="tools/loganalysis" />
@@ -146,7 +145,6 @@ jobs:
             <remove-project path="tools/test/mobly_snippets" />
             <remove-project path="tools/deviceinfra/prebuilts" />
             <remove-project path="tools/content_addressed_storage/prebuilts" />
-            <remove-project path="tools/platform-compat" />
           </manifest>
           EOF
           echo "--- trimmed projects: $(grep -c remove-project .repo/local_manifests/trim.xml)"
