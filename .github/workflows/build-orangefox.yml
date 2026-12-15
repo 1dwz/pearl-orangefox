@@ -147,7 +147,25 @@ jobs:
           source build/envsetup.sh; echo "envsetup rc=$?"
           export ALLOW_MISSING_DEPENDENCIES=true
           export LC_ALL=C
-          lunch ${{ github.event.inputs.makefile_name }}-eng; echo "lunch rc=$?"
+          # AOSP 16 / OrangeFox 16.0 要求 <product>-<release>-<variant>；沿用两段式会
+          # "Invalid lunch combo"，随后 make 没有 TARGET_PRODUCT 会 panic（那是后果不是原因）
+          export TARGET_RELEASE=trunk_staging
+          MK=${{ github.event.inputs.makefile_name }}
+          LUNCHED=0
+          for combo in "$MK-trunk_staging-eng" "$MK-trunk_staging-userdebug" "$MK-trunk_staging-user" "$MK-eng"; do
+            echo "--- try lunch $combo"
+            if lunch "$combo"; then echo "LUNCHED $combo"; LUNCHED=1; break; fi
+          done
+          if [ "$LUNCHED" != "1" ]; then
+            echo "FAIL: 所有 lunch 组合都失败；可用的产品如下："
+            echo "--- AndroidProducts.mk:"
+            cat ${{ github.event.inputs.device_path }}/AndroidProducts.mk || true
+            echo "--- 候选产品（scan）:"
+            ls -1 ${{ github.event.inputs.device_path }}/*.mk || true
+            exit 1
+          fi
+          echo "TARGET_PRODUCT=$(get_build_var TARGET_PRODUCT)"
+          echo "TARGET_RELEASE=$(get_build_var TARGET_RELEASE)"
           echo "=== 单次构建镜像 ==="
           make -j$(nproc --all) ${{ github.event.inputs.build_target }}image 2>&1 | tee build.log | tail -120
           echo "make_img rc=${PIPESTATUS[0]}"

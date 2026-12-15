@@ -14,6 +14,7 @@ export LC_ALL=C   # 字节级处理，避免 python/awk 按 GBK 解码 UTF-8 的
 
 TREE="${1:?需要 device tree 路径，例如 device/xiaomi/pearl}"
 ROOT="${2:-$(pwd)}"
+MKNAME="${3:-}"
 FIXES="$ROOT/fixes"
 
 echo "=== pearl-fix: tree=$TREE fixes=$FIXES"
@@ -110,4 +111,17 @@ for ref in device/xiaomi/mondrian device/xiaomi/sm84xx-common; do
   fi
 done
 
+# ---------- 7) AOSP 16 / OrangeFox 16.0: lunch 必须是 <product>-<release>-<variant> ----------
+# 实测错误: "Invalid lunch combo: twrp_pearl-eng / Valid combos must be of the form
+#            <product>-<release>-<variant>" -> lunch 失败 -> make 没有 TARGET_PRODUCT
+#           -> panic: Missing config trunk_staging（这只是后果，不是原因）
+AP="$TREE/AndroidProducts.mk"
+if [ -n "${MKNAME:-}" ] && [ -f "$AP" ]; then
+  if ! grep -q 'COMMON_LUNCH_CHOICES' "$AP"; then
+    printf '\n# pearl-fix: AOSP16 release-config 三段式 lunch\nCOMMON_LUNCH_CHOICES += \\\n    %s-trunk_staging-eng \\\n    %s-trunk_staging-userdebug \\\n    %s-trunk_staging-user\n' "$MKNAME" "$MKNAME" "$MKNAME" >> "$AP"
+    echo "+++ AndroidProducts.mk 追加 COMMON_LUNCH_CHOICES（$MKNAME-trunk_staging-*）"
+  else
+    echo "  OK  AndroidProducts.mk 已有 COMMON_LUNCH_CHOICES"
+  fi
+fi
 echo "=== pearl-fix 完成"
