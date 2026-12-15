@@ -125,10 +125,35 @@ jobs:
           git config --global user.email "builder@local"
           repo init --depth=1 -u "${{ github.event.inputs.manifest_url }}" -b "${{ github.event.inputs.manifest_branch }}"
           ls .repo/manifests/
+          # 砍掉对 recovery 构建毫无用处的测试套件：cts / vts / tradefed 是纯叶子，
+          # 没有任何其他项目的 Android.bp 依赖它们。省 sync 流量，也少数千个模块 →
+          # soong_build 分析阶段（内存怪兽）直接降压。
+          mkdir -p .repo/local_manifests
+          cat > .repo/local_manifests/trim.xml <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <manifest>
+            <remove-project path="cts" />
+            <remove-project path="test/vts" />
+            <remove-project path="test/vts-testcase/hal" />
+            <remove-project path="test/suite_harness" />
+            <remove-project path="test/app_compat/csuite" />
+            <remove-project path="test/dittosuite" />
+            <remove-project path="test/robolectric-extensions" />
+            <remove-project path="tools/tradefederation/core" />
+            <remove-project path="tools/tradefederation/contrib" />
+            <remove-project path="tools/loganalysis" />
+            <remove-project path="tools/netsim" />
+            <remove-project path="tools/test/mobly_snippets" />
+            <remove-project path="tools/deviceinfra/prebuilts" />
+            <remove-project path="tools/content_addressed_storage/prebuilts" />
+            <remove-project path="tools/platform-compat" />
+          </manifest>
+          EOF
+          echo "--- trimmed projects: $(grep -c remove-project .repo/local_manifests/trim.xml)"
 
       - name: Repo sync
         run: |
-          repo sync -j$(nproc --all) --force-sync --no-tags --optimized-fetch
+          repo sync -j8 --force-sync --no-tags --optimized-fetch
         working-directory: ${{ steps.pwd.outputs.workspace-folder }}
 
       - name: Detect release configs
@@ -187,7 +212,9 @@ jobs:
       - name: Set swap space
         uses: pierotofy/set-swap-space@master
         with:
-          swap-size-gb: 12
+          # 12GB 时 soong_build 把 swap 打满（12.2/12.3GB）后 runner 被 OOM 杀（见 run #49608648755）；
+          # 16GB RAM + 24GB swap = 40GB，足够容纳全量树分析期 ~27GB 的峰值
+          swap-size-gb: 24
 
       - name: Disable foreign vendorsetup.sh (envsetup 会 source 它们)
         run: |
@@ -260,19 +287,20 @@ jobs:
           sudo systemctl mask systemd-oomd systemd-oomd.socket 2>/dev/null || true
 
           echo "=== 构建镜像（后台跑 + 每 30s 打印内存/进度心跳）==="
-          # ⚠ AOSP16 全量树（989 个项目）的 soong_build 分析阶段是内存怪兽：
-          #   实测（run #49600167087 的 partial log）峰值冲到 15GB RAM + 12GB swap 打满，
-          #   然后 runner 被 "shutdown signal"（OOM）杀掉。soong_build 是 Go 程序，
-          #   用 GOMEMLIMIT 逼它更积极 GC，用内存换时间，比让机器进 swap 风暴强。
-          export GOMEMLIMIT=10GiB
-          export GOGC=100
-          # 再加一块 zram（压缩内存盘）当高速溢出，避免 12GB 磁盘 swap 抖动
-          sudo modprobe zram 2>/dev/null || true
-          if [ -b /dev/zram0 ]; then
+          # ⚠ AOSP16 全量树的 soong_build 分析阶段是内存怪兽：实测峰值 ~27GB
+          #   （15GB RAM + 12GB swap 全满，然后 runner 被 OOM 杀掉，exit 143）。
+          #   GOMEMLIMIT=10GiB 实测压不住（live heap 就 >10GB，只是徒增 GC，run #49608648755），
+          #   所以改成：swap 加到 24GB（16GB RAM + 24GB swap = 40GB 上限）+ 编译并发拉满 nproc。
+          sudo modprobe zram 2>&1 | head -2 || true
+          if [ -e /dev/zram0 ]; then
             echo 4G | sudo tee /sys/block/zram0/disksize >/dev/null 2>&1 || true
             sudo mkswap /dev/zram0 >/dev/null 2>&1 && sudo swapon -p 100 /dev/zram0 && echo "zram0 已启用" || true
+          else
+            echo "no /dev/zram0（内核无 zram 模块），只用磁盘 swap"
           fi
-          JOBS=2
+          echo "--- 总内存/swap"; free -m | head -3; swapon --show
+          JOBS=$(nproc --all)
+          echo "JOBS=$JOBS"
           make -j$JOBS ${{ github.event.inputs.build_target }}image > build.log 2>&1 &
           MPID=$!
           while kill -0 $MPID 2>/dev/null; do
