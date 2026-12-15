@@ -31,6 +31,10 @@ on:
         description: 'Lunch makefile name (设备树里注册的是 twrp_pearl；OrangeFox 只是换了 vendor/twrp 的实现)'
         required: false
         default: 'twrp_pearl'
+      release_config:
+        description: 'TARGET_RELEASE（留空=自动探测。android-16.0.0_r1 没有 trunk_staging，只有 bp2a/ap*/…）'
+        required: false
+        default: ''
       use_ccache:
         description: '启用 ccache（实测在本 runner 上会 Read-only 失败，默认 false）'
         required: false
@@ -51,18 +55,27 @@ jobs:
         uses: rokibhasansagar/slimhub_actions@main
 
       - name: Prepare the environment
+        # 只装缺的：runner 镜像里大部分工具已经存在；全量 apt install 实测要 32 分钟（run #49575365470）
         run: |
-          sudo apt update
-          DEBIAN_FRONTEND=noninteractive sudo apt install -yq \
-            bc bison build-essential ccache cpio curl flex g++-multilib gcc-multilib \
-            gperf git libncurses-dev libxml2-utils lz4 lzop pngcrush python3 python-is-python3 \
-            rsync schedtool unzip x11proto-core-dev xsltproc zip zlib1g-dev
+          sudo apt-get update -qq
+          NEED=""
+          for p in bc bison build-essential ccache cpio curl flex g++-multilib gcc-multilib \
+                   gperf git libncurses-dev libxml2-utils lz4 lzop pngcrush python3 python-is-python3 \
+                   rsync schedtool unzip x11proto-core-dev xsltproc zip zlib1g-dev; do
+            dpkg -s "$p" >/dev/null 2>&1 || NEED="$NEED $p"
+          done
+          echo "need to install:$NEED"
+          if [ -n "$NEED" ]; then
+            DEBIAN_FRONTEND=noninteractive sudo apt-get install -yq $NEED
+          fi
+          bc --version | head -1
 
-      - name: Install OpenJDK 17
+      - name: Install OpenJDK 21
+        # AOSP 16 (Baklava) 的 Java 工具链是 21；树里同步了 prebuilts/jdk/jdk21
         uses: actions/setup-java@v4
         with:
           distribution: 'zulu'
-          java-version: '17'
+          java-version: '21'
 
       - name: Install repo
         run: |
@@ -101,11 +114,49 @@ jobs:
           git config --global user.name "builder"
           git config --global user.email "builder@local"
           repo init --depth=1 -u "${{ github.event.inputs.manifest_url }}" -b "${{ github.event.inputs.manifest_branch }}"
-          cat .repo/manifests/default.xml | head -40
+          ls .repo/manifests/
 
       - name: Repo sync
         run: |
           repo sync -j$(nproc --all) --force-sync --no-tags --optimized-fetch
+        working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+
+      - name: Detect release configs
+        # AOSP 16 的 release config 真相在 build/release/release_configs/*.textproto。
+        # OrangeFox fox_16.0 == AOSP android-16.0.0_r1，那一版**没有** trunk_staging
+        # （trunk_staging 只在 AOSP main 上），只有 ap2a/ap3a/ap4a/bp1a/bp2a + aosp_current 别名；
+        # root/eng/user/userdebug 是 BUILD_VARIANT 容器，带 disallow_lunch_use: true，不能拿来 lunch。
+        # 硬写 trunk_staging 的结果：panic: Missing config trunk_staging（run #49575365470）。
+        id: rel
+        run: |
+          D=build/release/release_configs
+          echo "=== $D"
+          ls -1 "$D" 2>/dev/null | head -40 || echo "(missing)"
+          CAND=""
+          for f in "$D"/*.textproto; do
+            [ -f "$f" ] || continue
+            n=$(basename "$f" .textproto)
+            if grep -q 'disallow_lunch_use[[:space:]]*:[[:space:]]*true' "$f"; then
+              echo "  skip $n (disallow_lunch_use)"
+              continue
+            fi
+            CAND="$CAND $n"
+          done
+          # alias（例如 aosp_current -> bp2a）同样可以 lunch
+          if [ -f build/release/release_config_map.textproto ]; then
+            for a in $(sed -n 's/^[[:space:]]*name:[[:space:]]*"\([^"]*\)".*/\1/p' build/release/release_config_map.textproto); do
+              case " $CAND " in *" $a "*) ;; *) CAND="$CAND $a";; esac
+            done
+          fi
+          echo "=== lunch-usable:$CAND"
+          REL=""
+          # 优先 build/envsetup.sh 自己的默认 bp2a，再退到别名和其它发布配置
+          for p in bp2a aosp_current ap4a ap3a ap2a bp1a trunk_staging; do
+            case " $CAND " in *" $p "*) REL=$p; break;; esac
+          done
+          if [ -z "$REL" ]; then REL=$(echo $CAND | awk '{print $1}'); fi
+          if [ -z "$REL" ]; then echo "FATAL: 找不到可 lunch 的 release config"; exit 1; fi
+          echo "RELEASE_CONFIG=$REL" | tee -a $GITHUB_ENV
         working-directory: ${{ steps.pwd.outputs.workspace-folder }}
 
       - name: Clone device tree
@@ -119,7 +170,8 @@ jobs:
           bash "${GITHUB_WORKSPACE}/fixes/pearl-fix.sh" \
             "${{ github.event.inputs.device_path }}" \
             "${GITHUB_WORKSPACE}" \
-            "${{ github.event.inputs.makefile_name }}"
+            "${{ github.event.inputs.makefile_name }}" \
+            "${RELEASE_CONFIG}"
         working-directory: ${{ steps.pwd.outputs.workspace-folder }}
 
       - name: Set swap space
@@ -155,30 +207,32 @@ jobs:
             ccache -s | head -6 || true
           fi
           DEV=${{ github.event.inputs.device_name }}
+          MK=${{ github.event.inputs.makefile_name }}
+          REL="${{ github.event.inputs.release_config }}"
+          [ -z "$REL" ] && REL="${RELEASE_CONFIG}"
+          echo "release config = $REL"
           source build/envsetup.sh; echo "envsetup rc=$?"
           export ALLOW_MISSING_DEPENDENCIES=true
           export LC_ALL=C
-          # AOSP 16 / OrangeFox 16.0 要求 <product>-<release>-<variant>；沿用两段式会
-          # "Invalid lunch combo"，随后 make 没有 TARGET_PRODUCT 会 panic（那是后果不是原因）
-          export TARGET_RELEASE=trunk_staging
-          MK=${{ github.event.inputs.makefile_name }}
+          # AOSP 16 / OrangeFox 16.0 只接受 <product>-<release>-<variant>，
+          # 且 release 必须是真实的 release config 名（不是 trunk_staging）。
           LUNCHED=0
-          for combo in "$MK-trunk_staging-eng" "$MK-trunk_staging-userdebug" "$MK-trunk_staging-user" "$MK-eng"; do
-            echo "--- try lunch $combo"
-            if lunch "$combo"; then echo "LUNCHED $combo"; LUNCHED=1; break; fi
+          for v in userdebug eng user; do
+            echo "--- try lunch $MK $REL $v"
+            if lunch "$MK" "$REL" "$v"; then echo "LUNCHED $MK $REL $v"; LUNCHED=1; break; fi
           done
           if [ "$LUNCHED" != "1" ]; then
-            echo "FAIL: 所有 lunch 组合都失败；可用的产品如下："
-            echo "--- AndroidProducts.mk:"
-            cat ${{ github.event.inputs.device_path }}/AndroidProducts.mk || true
-            echo "--- 候选产品（scan）:"
-            ls -1 ${{ github.event.inputs.device_path }}/*.mk || true
+            echo "FAIL: 所有 lunch 组合都失败；诊断信息："
+            echo "--- AndroidProducts.mk:"; cat ${{ github.event.inputs.device_path }}/AndroidProducts.mk || true
+            echo "--- release_configs:"; ls -1 build/release/release_configs 2>/dev/null || true
+            echo "--- release-config 输出:"; tail -40 out/release-config.out 2>/dev/null || true
             exit 1
           fi
           echo "TARGET_PRODUCT=$(get_build_var TARGET_PRODUCT)"
           echo "TARGET_RELEASE=$(get_build_var TARGET_RELEASE)"
+          echo "TARGET_BUILD_VARIANT=$(get_build_var TARGET_BUILD_VARIANT)"
           echo "=== 单次构建镜像 ==="
-          make -j$(nproc --all) ${{ github.event.inputs.build_target }}image 2>&1 | tee build.log | tail -120
+          make -j$(nproc --all) ${{ github.event.inputs.build_target }}image 2>&1 | tee build.log | tail -150
           echo "make_img rc=${PIPESTATUS[0]}"
           echo "=== Phase 3: outputs ==="
           find out/target/product/$DEV -maxdepth 2 \( -name '*.img' -o -name '*.zip' \) 2>/dev/null | sort
@@ -188,6 +242,7 @@ jobs:
           echo "PRODUCED: $IMG ($(stat -c %s "$IMG") bytes)"
           echo "=== ccache 命中率 ==="
           ccache -s | head -12 || true
+          df -h /
         working-directory: ${{ steps.pwd.outputs.workspace-folder }}
 
       - name: Verify fixes landed
@@ -201,7 +256,7 @@ jobs:
             done
           done
           grep -n 'TW_BACKUP_EXCLUSIONS' ${{ github.event.inputs.device_path }}/BoardConfig.mk || true
-          grep -n 'PRODUCT_MAKEFILES' ${{ github.event.inputs.device_path }}/AndroidProducts.mk || true
+          grep -n 'PRODUCT_MAKEFILES\|COMMON_LUNCH' ${{ github.event.inputs.device_path }}/AndroidProducts.mk || true
         working-directory: ${{ steps.pwd.outputs.workspace-folder }}
 
       - name: Upload logs
