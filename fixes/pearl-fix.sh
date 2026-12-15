@@ -92,4 +92,22 @@ if grep -q 'FOX_VENDOR_BOOT_RECOVERY' "$TREE/vendorsetup.sh" 2>/dev/null; then
   echo "--- 检测到 OrangeFox 版 vendorsetup.sh：本线**不替换**它（TWRP 线才替换）"
   echo "    FOX_* 导出（tar/lz4/xz/zstd/busybox 等）必须保留，否则 FOx 功能缺失"
 fi
+# ---------- 6) vendorsetup.sh 在 `bash -e` 下不能 exit 1 ----------
+# envsetup.sh 会 source device/*/*/vendorsetup.sh；OrangeFox 版在参数不足时 exit 1，
+# 而 CI 的 step shell 是 bash -e，一个 exit 1 就把整个构建步干掉（实测：[error] exit code 1）。
+VS="$TREE/vendorsetup.sh"
+if [ -f "$VS" ] && grep -q 'exit 1' "$VS"; then
+  sed -i 's/^\([[:space:]]*\)exit 1/\1return 0/' "$VS"
+  echo "--- sanitized $VS: exit 1 -> return 0"
+  grep -n 'return 0' "$VS" | head -3
+fi
+
+# 参考机型的 vendorsetup.sh 一律禁用（不是我们的设备，且实测会失败）
+for ref in device/xiaomi/mondrian device/xiaomi/sm84xx-common; do
+  if [ -f "$ref/vendorsetup.sh" ]; then
+    mv "$ref/vendorsetup.sh" "$ref/vendorsetup.sh.disabled"
+    echo "--- disabled $ref/vendorsetup.sh (参考机型，构建不需要)"
+  fi
+done
+
 echo "=== pearl-fix 完成"

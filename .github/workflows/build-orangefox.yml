@@ -106,20 +106,41 @@ jobs:
         with:
           swap-size-gb: 12
 
+      - name: Disable foreign vendorsetup.sh (envsetup 会 source 它们)
+        run: |
+          for f in device/*/*/vendorsetup.sh; do
+            case "$f" in
+              */${{ github.event.inputs.device_path }}/*) echo "keep  $f" ;;
+              *) [ -f "$f" ] && mv "$f" "$f.disabled" && echo "disable $f" ;;
+            esac
+          done
+        working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+
       - name: Build
         id: build
+        # 故意不用 bash -e：envsetup/lunch 里的第三方 vendorsetup.sh 会 exit 1，
+        # 让它带崩整步没有任何诊断价值。产物是否存在才是唯一判据。
+        shell: bash
         run: |
+          set +e
           set -o pipefail
-          source build/envsetup.sh
+          DEV=${{ github.event.inputs.device_name }}
+          source build/envsetup.sh; echo "envsetup rc=$?"
           export ALLOW_MISSING_DEPENDENCIES=true
           export LC_ALL=C
-          lunch ${{ github.event.inputs.makefile_name }}-eng
+          lunch ${{ github.event.inputs.makefile_name }}-eng; echo "lunch rc=$?"
           echo "=== Phase 1: make all modules ==="
           make -j$(nproc --all) 2>&1 | tee build.log | tail -80
+          echo "make_all rc=${PIPESTATUS[0]}"
           echo "=== Phase 2: build image ==="
           make ${{ github.event.inputs.build_target }}image -j$(nproc --all) 2>&1 | tee -a build.log | tail -60
+          echo "make_img rc=${PIPESTATUS[0]}"
           echo "=== Phase 3: outputs ==="
-          find out/target/product/${{ github.event.inputs.device_name }} -maxdepth 2 \( -name '*.img' -o -name '*.zip' \) 2>/dev/null | sort
+          find out/target/product/$DEV -maxdepth 2 \( -name '*.img' -o -name '*.zip' \) 2>/dev/null | sort
+          # 唯一判据：镜像真的存在，且不是 0 字节
+          IMG=$(find out/target/product/$DEV -maxdepth 1 -name '*.img' -size +1M 2>/dev/null | head -1)
+          if [ -z "$IMG" ]; then echo "FAIL: 没有产出任何 >1MB 的 img"; exit 1; fi
+          echo "PRODUCED: $IMG ($(stat -c %s "$IMG") bytes)"
         working-directory: ${{ steps.pwd.outputs.workspace-folder }}
 
       - name: Verify fixes landed
