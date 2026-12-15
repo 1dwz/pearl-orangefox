@@ -36,9 +36,9 @@ on:
         required: false
         default: ''
       use_ccache:
-        description: '启用 ccache（实测在本 runner 上会 Read-only 失败，默认 false）'
+        description: '启用 ccache（带自测，失败自动退回；默认 true）'
         required: false
-        default: 'false'
+        default: 'true'
       build_target:
         description: 'Build target without the trailing "image": vendorboot / recovery / boot'
         required: false
@@ -51,22 +51,32 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Cleanup runner disk
-        uses: rokibhasansagar/slimhub_actions@main
+      - name: Free disk (fast targeted cleanup)
+        # 替代 slimhub（耍 7.6 分钟）：只删 runner 镜像里最大的无关工具链
+        run: |
+          df -h / | tail -1
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /usr/local/share/boost /opt/ghc \
+            /usr/local/.ghcup /opt/google/chrome /usr/lib/firefox /opt/microsoft \
+            /usr/local/share/powershell /usr/share/swift /usr/lib/jvm \
+            /opt/hostedtoolcache/CodeQL /opt/hostedtoolcache/Ruby /opt/hostedtoolcache/go \
+            /opt/hostedtoolcache/PyPy /opt/hostedtoolcache/Node 2>/dev/null || true
+          sudo apt-get clean || true
+          df -h / | tail -1
 
       - name: Prepare the environment
-        # 只装缺的：runner 镜像里大部分工具已经存在；全量 apt install 实测要 32 分钟（run #49575365470）
+        # 只装缺的。注意：apt-get update 必须放在 NEED 判定之后——
+        # 实测这条 update 在 runner 网络慢时会占 27 分钟（run #18），而工具链齐的时候根本不需要它。
         run: |
-          sudo apt-get update -qq
           NEED=""
           for p in bc bison build-essential ccache cpio curl flex g++-multilib gcc-multilib \
                    gperf git libncurses-dev libxml2-utils lz4 lzop pngcrush python3 python-is-python3 \
                    rsync schedtool unzip x11proto-core-dev xsltproc zip zlib1g-dev; do
             dpkg -s "$p" >/dev/null 2>&1 || NEED="$NEED $p"
           done
-          echo "need to install:$NEED"
+          echo "need to install:${NEED:-（无，跳过 apt）}"
           if [ -n "$NEED" ]; then
-            DEBIAN_FRONTEND=noninteractive sudo apt-get install -yq $NEED
+            sudo apt-get update -qq -o Acquire::Retries=3
+            DEBIAN_FRONTEND=noninteractive sudo apt-get install -yq --no-install-recommends $NEED
           fi
           bc --version | head -1
 
@@ -202,14 +212,21 @@ jobs:
         run: |
           set +e
           letf() { echo "[$(date -u +%H:%M:%S)] $*"; }
-          # ccache 实测在 runner 上会报 "Failed to create directory ~/.ccache/tmp: Read-only file system"
-          # 导致 0% 就失败（run #17）。默认关闭，需要时用 inputs.use_ccache=true 显式开启。
+          # ccache 在本 runner 上曾报 "Failed to create directory ~/.ccache/tmp: Read-only file system"
+          # 导致 0% 就失败（run #17）。现在：先自愈权限/目录，再跑一次功能性自测，
+          # 自测不过就自动退回不用 ccache（决不阻塞构建）。
           if [ "${{ github.event.inputs.use_ccache }}" = "true" ]; then
-            mkdir -p $HOME/.ccache/tmp; chmod -R u+w $HOME/.ccache 2>/dev/null || true
-            rm -rf $HOME/.ccache/tmp; mkdir -p $HOME/.ccache/tmp /tmp/ccache-tmp
-            export USE_CCACHE=1 CCACHE_EXEC=/usr/bin/ccache CCACHE_DIR=$HOME/.ccache CCACHE_TEMPDIR=/tmp/ccache-tmp
-            ccache -z >/dev/null 2>&1 || true
-            ccache -s | head -6 || true
+            chmod -R u+w "$HOME/.ccache" 2>/dev/null || true
+            rm -rf "$HOME/.ccache/tmp"
+            mkdir -p "$HOME/.ccache/tmp" /tmp/ccache-tmp
+            export CCACHE_DIR="$HOME/.ccache" CCACHE_TEMPDIR=/tmp/ccache-tmp CCACHE_EXEC=/usr/bin/ccache
+            printf 'int main(){return 0;}\n' > /tmp/cc.c
+            if ccache gcc /tmp/cc.c -o /tmp/cc && ccache -s >/dev/null 2>&1; then
+              export USE_CCACHE=1
+              echo "ccache 自测 OK"; ccache -z >/dev/null 2>&1 || true; ccache -s | head -6 || true
+            else
+              echo "ccache 自测失败 -> 本次不用 ccache（不阻塞构建）"; unset USE_CCACHE
+            fi
           fi
           DEV=${{ github.event.inputs.device_name }}
           MK=${{ github.event.inputs.makefile_name }}
