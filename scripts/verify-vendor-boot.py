@@ -140,6 +140,7 @@ def main():
     print("=== %s (%d bytes)" % (a.image, len(data)))
     errs, warns = [], []
 
+    print("体积: %d / %d bytes (余 %d)" % (len(data), MAX_SIZE, MAX_SIZE - len(data)))
     if len(data) > MAX_SIZE:
         errs.append("体积 %d > 64MiB，刷不进 vendor_boot 分区" % len(data))
 
