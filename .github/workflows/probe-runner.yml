@@ -3,11 +3,15 @@ name: probe-runner
 # 目的：在真正编译之前，把「这台 runner 的内核能提供什么 swap 机制」问清楚。
 # 起因：run #19 第 16 步 `modprobe zram` 报
 #   FATAL: Module zram not found in directory /lib/modules/6.8.0-1073-azure
-# 于是 24G zram 从未生效，只用上 4G 磁盘 swap，构建在 soong_build 14GB 时被 143 掐死。
-# 本探针只跑 2~3 分钟，代价远小于再赌一次 3 小时。
+# 于是 24G zram 从未生效，只用上 4G 磁盘 swap，soong_build 涨到 14GB 时 job 被杀（exit 143）。
+# 已得结论（probe #2，2026-12-16）：
+#   - CONFIG_ZRAM=m 但 /lib/modules 里没有任何模块树 → zram 不可能加载
+#   - CONFIG_ZSWAP=y 且 /sys/module/zswap/parameters/* 齐全 → 压缩 swap 可用，无需模块
+#   - 无 earlyoom / 无 systemd-oomd / 无 cgroup 上限 → 143 来自平台：'The runner has received a shutdown signal'
+#   - 默认 zpool=zbud 把压缩比硬顶在 2:1（Zswapped 11.18G → Zswap 5.59G），frontier ≈ 20.5GB
+# 本轮要回答：zsmalloc 能拿到多少压缩比、apt 能否把 zram 装回来、容量上限能到多少。
+# 容量测试必须放在最后一步：它会（故意）把 runner 撑爆，之后的步骤不会执行。
 
-# workflow_dispatch 只对默认分支的 workflow 生效，所以这里用 paths 过滤的 push 触发：
-# 改动 scripts/probe-runner-trigger 就重跑一次探针。
 on:
   workflow_dispatch:
   push:
@@ -24,172 +28,95 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 20
     steps:
-      - name: 1. 内核与模块
+      - name: 1. 内核与模块（已知：无 zram 模块树）
         run: |
           set +e
-          echo "##### uname"; uname -a
-          echo "##### cmdline"; cat /proc/cmdline
-          echo "##### /lib/modules"; ls -1 /lib/modules/
-          echo "##### 树里到底有没有 zram*"; find /lib/modules -maxdepth 4 -name 'zram*' 2>/dev/null | head
-          echo "##### 内核配置（内建 or 模块）"
-          for k in ZRAM ZSMALLOC ZSWAP ZPOOL ZBUD Z3FOLD ZSTD_LZ4 LZ4_COMPRESS CRYPTO_LZ4 CRYPTO_LZO CRYPTO_ZSTD CRYPTO_DEFLATE CRYPTO_LZ4HC; do
+          uname -a; cat /proc/cmdline
+          ls -1 /lib/modules/
+          find /lib/modules -maxdepth 4 -name 'zram*' 2>/dev/null | head || echo "无 zram*"
+          for k in ZRAM ZSMALLOC ZSWAP ZPOOL ZBUD Z3FOLD CRYPTO_LZ4 CRYPTO_LZ4HC CRYPTO_ZSTD CRYPTO_DEFLATE; do
             printf '%-18s %s\n' "$k" "$(grep -E "^CONFIG_${k}[= ]" /boot/config-$(uname -r) 2>/dev/null | head -1)"
           done
-          echo "##### 有没有 config 文件"; ls /boot/config-* 2>/dev/null | head -3
-          echo "##### modprobe 实测"
-          sudo modprobe zram; echo "modprobe zram rc=$?"
-          ls -l /dev/zram0 2>/dev/null || echo "无 /dev/zram0"
 
-      - name: 2. zswap 能力（无需模块，若内核内建）
+      - name: 2. zpool / compressor 矩阵
         run: |
           set +e
-          echo "##### /sys/module/zswap"; ls -l /sys/module/zswap/parameters/ 2>/dev/null || echo "无 zswap 模块/内建"
-          for f in /sys/module/zswap/parameters/*; do
-            [ -e "$f" ] && printf '%-52s = %s\n' "$f" "$(cat "$f" 2>/dev/null)"
-          done
-          echo "##### meminfo 里的 zswap 行"; grep -iE '^(swap|zswap)' /proc/meminfo
-          echo "##### 可用 compressor / zpool"
-          cat /sys/module/zswap/parameters/compressor 2>/dev/null
-          cat /sys/module/zswap/parameters/zpool 2>/dev/null
-
-      - name: 3. 谁在内存压力下杀进程
-        run: |
-          set +e
-          echo "##### earlyoom / systemd-oomd"
-          systemctl is-active earlyoom 2>&1; systemctl is-active systemd-oomd 2>&1; systemctl is-active systemd-oomd.socket 2>&1
-          pgrep -a earlyoom; pgrep -a oomd
-          systemctl list-units --all --no-pager 2>/dev/null | grep -iE 'oom|early' || echo "无相关 unit"
-          echo "##### 压力指标与内存上限"
-          cat /proc/pressure/memory 2>/dev/null
-          echo "cgroup memory.max = $(cat /sys/fs/cgroup/memory.max 2>/dev/null)"
-          echo "cgroup memory.high = $(cat /sys/fs/cgroup/memory.high 2>/dev/null)"
-          echo "##### 现有 swap 与磁盘"
-          free -m; swapon --show; df -h /
-
-      - name: 4. 能力实测：zswap + 12G swapfile 能不能塞下 24G 匿名内存
-        run: |
-          set +e
-          echo "===== 开启 zswap（不依赖任何模块）"
-          for c in lz4 lz4hc deflate zstd; do
-            if echo "$c" | sudo tee /sys/module/zswap/parameters/compressor >/dev/null 2>&1; then
-              echo "compressor 设为 $c 成功"; break
-            fi
-          done
-          echo 40 | sudo tee /sys/module/zswap/parameters/max_pool_percent >/dev/null 2>&1
-          echo 1 | sudo tee /sys/module/zswap/parameters/enabled >/dev/null 2>&1
-          echo "enabled=$(cat /sys/module/zswap/parameters/enabled 2>/dev/null) compressor=$(cat /sys/module/zswap/parameters/compressor 2>/dev/null) pool=$(cat /sys/module/zswap/parameters/max_pool_percent 2>/dev/null)"
-
-          echo "===== 建 12G swapfile（先看盘够不够）"
-          sudo swapoff /swapfile 2>/dev/null || true
-          sudo rm -f /swapfile
-          df -h / 
-          sudo fallocate -l 12G /swapfile 2>/dev/null || sudo dd if=/dev/zero of=/swapfile bs=1M count=12288 status=none
-          sudo chmod 600 /swapfile && sudo mkswap /swapfile >/dev/null && sudo swapon -p 10 /swapfile
-          sudo sysctl -w vm.swappiness=100 vm.page-cluster=0 vm.vfs_cache_pressure=50 >/dev/null
-          free -m; swapon --show; df -h /
-
-          echo "===== 分配 24G 匿名内存，逐 MB 触碰（模拟 soong_build 27G 峰值）"
-          cat > /tmp/hog.py <<'PY'
-          import time, sys
-          N = 24 * 1024          # MB
-          CH = 64                # 每次 64MB
-          blocks = []
-          t0 = time.time()
-          try:
-              for i in range(N // CH):
-                  b = bytearray(CH * 1024 * 1024)
-                  for j in range(0, len(b), 4096):
-                      b[j] = 1
-                  blocks.append(b)
-                  if i % 64 == 0:
-                      mb = (i + 1) * CH
-                      with open('/proc/meminfo') as f:
-                          mi = dict(l.split(':') for l in f.read().splitlines())
-                      def g(k): return mi.get(k, '0 kB').strip()
-                      print(f"{time.time()-t0:6.1f}s  alloc={mb}MB  MemFree={g('MemFree')}  SwapFree={g('SwapFree')}  "
-                            f"Zswap={g('Zswap')}  Zswapped={g('Zswapped')}", flush=True)
-          except MemoryError as e:
-              print("MemoryError:", e, flush=True)
-              sys.exit(3)
-          print(f"OK 存活：{N}MB 全部触碰完成，用时 {time.time()-t0:.1f}s")
-          PY
-          python3 /tmp/hog.py; echo "hog rc=$?"
-          echo "===== 收尾统计"
-          free -m; swapon --show; grep -iE '^(swap|zswap)' /proc/meminfo
-
-      - name: 5. zpool / compressor 矩阵（zbud 只有 2:1，zsmalloc 能否用）
-        run: |
-          set +e
-          echo "##### 逐个试 zpool"
+          echo "##### 逐个试 zpool（写不进会静默失败，必须回读）"
           for z in zsmalloc zbud z3fold; do
-            if echo "$z" | sudo tee /sys/module/zswap/parameters/zpool >/dev/null 2>&1; then
-              now=$(cat /sys/module/zswap/parameters/zpool)
-              [ "$now" = "$z" ] && echo "zpool=$z  ACCEPTED" || echo "zpool=$z  rejected (now=$now)"
-            else
-              echo "zpool=$z  write failed"
-            fi
+            echo "$z" | sudo tee /sys/module/zswap/parameters/zpool >/dev/null 2>&1
+            now=$(cat /sys/module/zswap/parameters/zpool)
+            [ "$now" = "$z" ] && echo "zpool=$z  ACCEPTED" || echo "zpool=$z  rejected (now=$now)"
           done
           echo "##### 逐个试 compressor"
           for c in lz4hc lz4 zstd deflate lzo; do
-            if echo "$c" | sudo tee /sys/module/zswap/parameters/compressor >/dev/null 2>&1; then
-              now=$(cat /sys/module/zswap/parameters/compressor)
-              [ "$now" = "$c" ] && echo "compressor=$c  ACCEPTED" || echo "compressor=$c  rejected (now=$now)"
-            fi
+            echo "$c" | sudo tee /sys/module/zswap/parameters/compressor >/dev/null 2>&1
+            now=$(cat /sys/module/zswap/parameters/compressor)
+            [ "$now" = "$c" ] && echo "compressor=$c  ACCEPTED" || echo "compressor=$c  rejected (now=$now)"
           done
-          echo "##### 选定：zsmalloc + lz4hc(回退 lz4)"
+          echo "##### 最终选择"
+          echo zsmalloc | sudo tee /sys/module/zswap/parameters/zpool >/dev/null 2>&1
           for c in lz4hc lz4 deflate lzo; do
             echo "$c" | sudo tee /sys/module/zswap/parameters/compressor >/dev/null 2>&1
-            [ "$(cat /sys/module/zswap/parameters/compressor)" = "$c" ] && { echo "final compressor=$c"; break; }
+            [ "$(cat /sys/module/zswap/parameters/compressor)" = "$c" ] && { echo "compressor=$c"; break; }
           done
-          echo zsmalloc | sudo tee /sys/module/zswap/parameters/zpool >/dev/null 2>&1
-          echo "final zpool=$(cat /sys/module/zswap/parameters/zpool) compressor=$(cat /sys/module/zswap/parameters/compressor)"
+          echo "final: zpool=$(cat /sys/module/zswap/parameters/zpool) compressor=$(cat /sys/module/zswap/parameters/compressor)"
 
-      - name: 6. zram 能不能用 apt 装回来（linux-modules-extra）
+      - name: 3. zram 能否用 apt 装回来（linux-modules-extra）
         run: |
           set +e
           K=$(uname -r)
-          echo "##### 候选包"; apt-cache policy "linux-modules-extra-$K" 2>&1 | head -8
-          echo "##### dry-run 装"
-          timeout 120 sudo apt-get install -s -y "linux-modules-extra-$K" 2>&1 | tail -8; echo "dry-run rc=$?"
-          echo "##### 真装（120s 上限）"
-          timeout 120 sudo apt-get install -y -q --no-install-recommends "linux-modules-extra-$K" 2>&1 | tail -6; echo "install rc=$?"
+          echo "##### apt-cache policy"; apt-cache policy "linux-modules-extra-$K" 2>&1 | head -8
+          echo "##### dry-run"
+          timeout 120 sudo apt-get install -s -y "linux-modules-extra-$K" 2>&1 | tail -8
+          echo "##### 真装（180s 上限，慢就放弃这条路）"
+          timeout 180 sudo apt-get install -y -q --no-install-recommends "linux-modules-extra-$K" 2>&1 | tail -6
           sudo depmod -a 2>/dev/null
           sudo modprobe zram; echo "modprobe zram rc=$?"
-          ls -l /dev/zram0 2>/dev/null || echo "仍然无 /dev/zram0"
+          if [ -e /dev/zram0 ]; then
+            echo 8G | sudo tee /sys/block/zram0/disksize >/dev/null
+            echo lz4 | sudo tee /sys/block/zram0/comp_algorithm >/dev/null 2>&1
+            sudo mkswap /dev/zram0 >/dev/null && sudo swapon -p 100 /dev/zram0 && echo "zram0 OK（8G 实测可用）"
+          else
+            echo "仍然无 /dev/zram0 → zram 这条路关闭"
+          fi
+          swapon --show; df -h /
 
-      - name: 7. 用 zsmalloc 再测一次容量上限（目标 27G）
+      - name: 4. 容量上限实测（zsmalloc + lz4hc + 16G swapfile，目标 27G）
+        # 数据刻意半可压缩（递增 int 序列 → lz4 约 2~3:1），不拿全零页骗自己。
         run: |
           set +e
           sudo swapoff /swapfile 2>/dev/null || true; sudo rm -f /swapfile
-          echo 16G | sudo fallocate -l 16G /swapfile 2>/dev/null || sudo dd if=/dev/zero of=/swapfile bs=1M count=16384 status=none
+          sudo fallocate -l 16G /swapfile 2>/dev/null || sudo dd if=/dev/zero of=/swapfile bs=1M count=16384 status=none
           sudo chmod 600 /swapfile && sudo mkswap /swapfile >/dev/null && sudo swapon -p 10 /swapfile
           echo 45 | sudo tee /sys/module/zswap/parameters/max_pool_percent >/dev/null
-          echo 1 | sudo tee /sys/module/zswap/parameters/enabled >/dev/null
+          echo 1  | sudo tee /sys/module/zswap/parameters/enabled >/dev/null
           sudo sysctl -w vm.swappiness=150 vm.page-cluster=0 vm.vfs_cache_pressure=50 vm.min_free_kbytes=1572864 >/dev/null
-          echo "zpool=$(cat /sys/module/zswap/parameters/zpool) compressor=$(cat /sys/module/zswap/parameters/compressor) pool=$(cat /sys/module/zswap/parameters/max_pool_percent)% min_free=$(cat /proc/sys/vm/min_free_kbytes)"
+          echo "zpool=$(cat /sys/module/zswap/parameters/zpool) compressor=$(cat /sys/module/zswap/parameters/compressor) pool=$(cat /sys/module/zswap/parameters/max_pool_percent)% min_free_kbytes=$(cat /proc/sys/vm/min_free_kbytes)"
           free -m; swapon --show; df -h /
-          cat > /tmp/hog2.py <<'PY'
-          import time, sys
-          N = 30 * 1024; CH = 128
-          blocks = []; t0 = time.time()
-          def mi():
+
+          cat > /tmp/hog3.py <<'PY'
+          import time, sys, array
+          N = 30 * 1024; CH = 128          # 30GB 目标，每次 128MB
+          blocks = []; t0 = time.time(); i = 0
+          def mem():
               d = {}
               for l in open('/proc/meminfo'):
-                  k, v = l.split(':')
-                  d[k] = v.strip()
+                  k, v = l.split(':'); d[k] = v.strip()
               return d
           try:
               for i in range(N // CH):
-                  b = bytearray(CH * 1024 * 1024)
-                  b[::4096] = b'\x01' * (len(b) // 4096)   # 每页写 1 字节（好压缩，模拟极端）
-                  blocks.append(b)
-                  mb = (i + 1) * CH
-                  m = mi()
-                  print(f"{time.time()-t0:6.1f}s alloc={mb:6d}MB MemFree={m['MemFree']:>10s} SwapFree={m['SwapFree']:>10s} "
-                        f"Zswap={m['Zswap']:>10s} Zswapped={m['Zswapped']:>10s}", flush=True)
+                  # 半可压缩：N 个递增 uint32，模拟堆里常见的指针/索引密集页
+                  per = CH * 1024 * 1024 // 4
+                  a = array.array('I', range(i * per, (i + 1) * per))
+                  blocks.append(a)
+                  if i % 4 == 0:
+                      m = mem()
+                      print(f"{time.time()-t0:6.1f}s alloc={(i+1)*CH:6d}MB MemFree={m['MemFree']:>10s} "
+                            f"SwapFree={m['SwapFree']:>10s} Zswap={m['Zswap']:>10s} Zswapped={m['Zswapped']:>10s}", flush=True)
           except MemoryError:
-              print("MemoryError at", (i+1)*CH, "MB"); sys.exit(3)
+              print(f"MemoryError at {(i+1)*CH}MB")
+              sys.exit(3)
           print(f"OK 存活到最后：{N}MB，用时 {time.time()-t0:.1f}s")
           PY
-          timeout 300 python3 /tmp/hog2.py; echo "hog2 rc=$?"
+          timeout 420 python3 /tmp/hog3.py; echo "hog3 rc=$?"
           free -m; grep -iE '^(swap|zswap)' /proc/meminfo
