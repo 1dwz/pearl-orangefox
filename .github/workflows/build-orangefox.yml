@@ -231,31 +231,69 @@ jobs:
             --json preflight.json
         working-directory: ${{ steps.pwd.outputs.workspace-folder }}
 
-      - name: Set swap space (zram 24G 优先 + 磁盘 4G 兜底)
+      - name: Set swap space (zram 24G via linux-modules-extra / 回退 zswap+zsmalloc / 硬闸门 20G)
         # 关键判据：soong_build 分析期峰值 ~27GB（实测 run #49608648755：
         #   17:42:43 14.6G/16G + swap 1.6G -> 17:46:43 swap 12.2/12.3G 打满 -> 17:47:08 exit 143）。
-        # 纯磁盘 swap（20G）能装下但把 soong 拖成磁盘速度：分析 48 分钟起，
-        # 而且 #15 仍然在 93 分钟被 OOM 打死（job log 全丢）。
-        # zram 是压缩内存盘（lz4hc 约 3:1），24GB 只用掉约 8GB 真实内存，
-        # 却提供 24GB 高速 swap —— 容量够 27GB 峰值，速度是磁盘的 5~10 倍。
+        #
+        # 2026-12-16 run #19 实测教训：`modprobe zram` 报
+        #   FATAL: Module zram not found in directory /lib/modules/6.8.0-1073-azure
+        # 于是 zram 一行都没生效，只剩 4G 磁盘 swap，soong_build 涨到 14G 后整个 job 被杀（143）。
+        # probe-runner #6 实测（同镜像 ubuntu-22.04 / 内核 6.8.0-1073-azure）：
+        #   - zram 是 =m 但 /lib/modules 里没有任何模块树 → 裸 modprobe 必失败
+        #   - apt 装 linux-modules-extra-$(uname -r) 后 `modprobe zram rc=0`，/dev/zram0 8G swapon 成功
+        #   - 万一装不上：CONFIG_ZSWAP=y 且 /sys/module/zswap/parameters/* 齐全，
+        #     zpool=zsmalloc + compressor=lz4hc 实测 ACCEPTED（默认 zbud 会把压缩比硬顶在 2:1）
+        # 所以：主路 zram(24G) → 退路 zswap(zsmalloc/lz4hc, 45%) → 两者都无则直接 exit 1。
+        # **硬闸门**：必须回读验证后判量；上次就是 `|| true` 把失败吃掉、4G 冒充成功、白烧 3 小时。
         run: |
-          free -m | head -3
-          sudo modprobe zram 2>&1 | head -2 || true
+          set +e
+          free -m | head -3; df -h /
+          ZRAM_OK=0
+          if [ ! -e /dev/zram0 ]; then
+            K=$(uname -r)
+            echo "--- 无 /dev/zram0，装 linux-modules-extra-$K"
+            timeout 240 sudo apt-get install -y -q --no-install-recommends "linux-modules-extra-$K" 2>&1 | tail -3
+            echo "apt rc=${PIPESTATUS[0]}"
+            sudo depmod -a 2>/dev/null
+            sudo modprobe zram 2>&1 | head -2
+          fi
           if [ -e /dev/zram0 ]; then
             echo 24G | sudo tee /sys/block/zram0/disksize >/dev/null
-            echo lz4hc | sudo tee /sys/block/zram0/comp_algorithm >/dev/null 2>&1 \
-              || echo lz4 | sudo tee /sys/block/zram0/comp_algorithm >/dev/null 2>&1 || true
-            sudo mkswap /dev/zram0 >/dev/null && sudo swapon -p 100 /dev/zram0 && echo "zram0 已启用（优先级 100）"
-          else
-            echo "没有 /dev/zram0（内核无 zram），退回磁盘 swap"
+            for c in lz4hc lz4; do
+              echo "$c" | sudo tee /sys/block/zram0/comp_algorithm >/dev/null 2>&1
+              [ "$(cat /sys/block/zram0/comp_algorithm 2>/dev/null | grep -oE '\[[a-z0-9]+\]' | tr -d '[]')" = "$c" ] && break
+            done
+            sudo mkswap /dev/zram0 >/dev/null 2>&1 && sudo swapon -p 100 /dev/zram0 && ZRAM_OK=1
+            echo "zram0: disksize=$(cat /sys/block/zram0/disksize) algo=$(cat /sys/block/zram0/comp_algorithm) ZRAM_OK=$ZRAM_OK"
           fi
-          # 磁盘 swap 只留 4G 兜底：盘上要留给 AOSP 树 + out/（心跳里的 df 就是为这个加的）
+          # 磁盘 swap 兜底：zram 满了之后的溢出出口（默认 8G；盘紧就降 4G）
           sudo swapoff /swapfile 2>/dev/null || true
           sudo rm -f /swapfile
-          sudo fallocate -l 4G /swapfile 2>/dev/null || sudo dd if=/dev/zero of=/swapfile bs=1M count=4096 status=none
+          FREE_GB=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
+          SWGB=8; [ "${FREE_GB:-0}" -lt 28 ] && SWGB=4
+          echo "磁盘可用 ${FREE_GB}GB -> swapfile ${SWGB}G（out/ 还要在同一个盘上长）"
+          sudo fallocate -l ${SWGB}G /swapfile 2>/dev/null || sudo dd if=/dev/zero of=/swapfile bs=1M count=$((SWGB*1024)) status=none
           sudo chmod 600 /swapfile && sudo mkswap /swapfile >/dev/null && sudo swapon -p 10 /swapfile
-          sudo sysctl -w vm.swappiness=100 vm.page-cluster=0 vm.vfs_cache_pressure=50 >/dev/null
+          if [ "$ZRAM_OK" != "1" ]; then
+            echo "!!! zram 不可用 -> 退路 zswap(zsmalloc+lz4hc)"
+            echo zsmalloc | sudo tee /sys/module/zswap/parameters/zpool >/dev/null 2>&1
+            echo lz4hc  | sudo tee /sys/module/zswap/parameters/compressor >/dev/null 2>&1
+            echo 45    | sudo tee /sys/module/zswap/parameters/max_pool_percent >/dev/null 2>&1
+            echo 1     | sudo tee /sys/module/zswap/parameters/enabled >/dev/null 2>&1
+            echo "zswap: enabled=$(cat /sys/module/zswap/parameters/enabled) zpool=$(cat /sys/module/zswap/parameters/zpool) comp=$(cat /sys/module/zswap/parameters/compressor) pool=$(cat /sys/module/zswap/parameters/max_pool_percent)%"
+          else
+            # zram 自己就会压缩，zswap 在前头只会白做一次（双重重压缩）
+            echo 0 | sudo tee /sys/module/zswap/parameters/enabled >/dev/null 2>&1
+          fi
+          sudo sysctl -w vm.swappiness=150 vm.page-cluster=0 vm.vfs_cache_pressure=50 vm.min_free_kbytes=1572864 >/dev/null
           swapon --show; free -m | head -3; df -h /
+          # 硬闸门：总量 < 20G 宁可不跑（27G 峰值必然再次被杀，白烧 3 小时）
+          TOTAL=$(free -m | awk '/^Swap:/{print $2}')
+          echo "swap 总量 = ${TOTAL}MB"
+          if [ "${TOTAL:-0}" -lt 20480 ]; then
+            echo "FATAL: swap 只有 ${TOTAL}MB（含磁盘兜底），远低于 27G 峰值需求 -> 拒绝继续"
+            exit 1
+          fi
 
       - name: Disable foreign vendorsetup.sh (envsetup 会 source 它们)
         run: |
@@ -333,6 +371,7 @@ jobs:
           JOBS=$(nproc --all)
           echo "JOBS=$JOBS"
           HB=0
+          LOW=0
           PHASE="soong-analysis"
           letf "phase=$PHASE (soong_build 分析/kati；out/soong/build.ninja 出现后转入 ninja)"
           make -j$JOBS ${{ github.event.inputs.build_target }}image > build.log 2>&1 &
@@ -347,6 +386,20 @@ jobs:
             LINE="$(date -u +%H:%M:%S) [$PHASE] mem $(free -m | awk '/^Mem:/{print $3"M/"$2"M"}') swap $(free -m | awk '/^Swap:/{print $3"M/"$2"M"}') disk $(df -h / | awk 'NR==2{print $3"/"$2}') | log $(wc -l < build.log) lines | $(ps -eo rss,comm --sort=-rss --no-headers | head -1 | awk '{printf "top=%s(%dM)",$2,$1/1024}')"
             echo "$LINE" | tee -a /tmp/progress.txt
             echo "  > $(tail -1 build.log | cut -c1-200)" | tee -a /tmp/progress.txt
+            # 低内存保护：run #19 的 143 是平台看门狗（'The runner has received a shutdown signal'）
+            # 在 RAM 被吃干时把整个 job 停掉——连 if: always() 的上传步骤一起跳过，build.log 就丢了。
+            # 所以自己先一步收工：内存+swap 同时见底时主动 kill make，保住现场。
+            MF=$(free -m | awk '/^Mem:/{print $7}'); SF=$(free -m | awk '/^Swap:/{print $4}')
+            if [ "${MF:-0}" -lt 400 ] && [ "${SF:-0}" -lt 600 ]; then
+              LOW=$((LOW+1))
+            else
+              LOW=0
+            fi
+            if [ "$LOW" -ge 3 ]; then
+              echo "OOM-GUARD: MemAvailable=${MF}MB SwapFree=${SF}MB 连续 3 次见底 -> 主动终止 make 保住现场"
+              kill -TERM $MPID 2>/dev/null; sleep 5; kill -KILL $MPID 2>/dev/null
+              break
+            fi
             # 每 10 次心跳（5 分钟）把进度推到 ci-progress 分支：
             # runner 被 OOM/磁盘打死时，job log 会整段丢失（run #49669035343 就是这样），
             # 只有分支上的进度能留下现场。
