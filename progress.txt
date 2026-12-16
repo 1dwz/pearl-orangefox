@@ -1,0 +1,20 @@
+13:10:32 [soong-analysis] mem 2006M/15988M swap 3M/32767M disk 115G/146G | log 123 lines | top=Runner.Worker(116M)
+  > [ 70% 92/131] compile /home/runner/work/pearl-orangefox/pearl-orangefox/workspace/out/host/linux-x86/bin/go/soong-cc/pkg/android/soong/cc.a
+13:11:02 [soong-analysis] mem 2102M/15988M swap 4M/32767M disk 116G/146G | log 152 lines | top=compile(220M)
+  > [ 92% 121/131] compile /home/runner/work/pearl-orangefox/pearl-orangefox/workspace/out/host/linux-x86/bin/go/xsdc-soong-rules/pkg/android/soong/xsdc.a
+13:11:32 [soong-analysis] mem 7079M/15988M swap 87M/32767M disk 116G/146G | log 161 lines | top=soong_build(6204M)
+  > [ 99% 130/131] cp /home/runner/work/pearl-orangefox/pearl-orangefox/workspace/out/host/linux-x86/bin/soong_build
+13:12:02 [soong-analysis] mem 11802M/15988M swap 159M/32767M disk 116G/146G | log 161 lines | top=soong_build(10934M)
+  > [ 99% 130/131] cp /home/runner/work/pearl-orangefox/pearl-orangefox/workspace/out/host/linux-x86/bin/soong_build
+13:12:32 [soong-analysis] mem 12830M/15988M swap 789M/32767M disk 116G/146G | log 161 lines | top=soong_build(12102M)
+  > [ 99% 130/131] cp /home/runner/work/pearl-orangefox/pearl-orangefox/workspace/out/host/linux-x86/bin/soong_build
+13:13:02 [soong-analysis] mem 13359M/15988M swap 3569M/32767M disk 116G/146G | log 161 lines | top=soong_build(12329M)
+  > [ 99% 130/131] cp /home/runner/work/pearl-orangefox/pearl-orangefox/workspace/out/host/linux-x86/bin/soong_build
+13:13:32 [soong-analysis] mem 12425M/15988M swap 5853M/32767M disk 116G/146G | log 161 lines | top=soong_build(11289M)
+  > [ 99% 130/131] cp /home/runner/work/pearl-orangefox/pearl-orangefox/workspace/out/host/linux-x86/bin/soong_build
+13:14:02 [soong-analysis] mem 13410M/15988M swap 10282M/32767M disk 116G/146G | log 161 lines | top=soong_build(11817M)
+  > [ 99% 130/131] cp /home/runner/work/pearl-orangefox/pearl-orangefox/workspace/out/host/linux-x86/bin/soong_build
+13:14:32 [soong-analysis] mem 13009M/15988M swap 13216M/32767M disk 116G/146G | log 161 lines | top=soong_build(10540M)
+  > [ 99% 130/131] cp /home/runner/work/pearl-orangefox/pearl-orangefox/workspace/out/host/linux-x86/bin/soong_build
+13:15:03 [soong-analysis] mem 13268M/15988M swap 12997M/32767M disk 116G/146G | log 161 lines | top=soong_build(10808M)
+  > [ 99% 130/131] cp /home/runner/work/pearl-orangefox/pearl-orangefox/workspace/out/host/linux-x86/bin/soong_build
