@@ -52,7 +52,9 @@ on:
 jobs:
   build:
     runs-on: ubuntu-22.04
-    timeout-minutes: 300
+    # AOSP16 全量树在 4C/16G runner 上：sync 15m + soong 分析/kati 48m + 编译 2h+
+    # 300 分钟会卡在编译末尾，给到 350（GitHub 单 job 上限 360）
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
 
