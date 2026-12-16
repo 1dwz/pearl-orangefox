@@ -36,18 +36,28 @@ on:
         required: false
         default: ''
       use_ccache:
-        description: '启用 ccache（带自测，失败自动退回；默认 true）'
+        # ⚠ AOSP16 的 ninja 动作跑在 sbox 沙箱里，$HOME/.ccache 在沙箱内是只读的：
+        #   ccache: error: Failed to create temporary file for
+        #   /home/runner/.ccache/tmp/tmp.cpp_stdout.xxx: Read-only file system
+        # 自测（在沙箱外编译一个 .c）根本发现不了，run #49655392975 就是这么在
+        # 编译 30881 个目标的第 150 个上炸掉的。所以默认关闭。
+        description: '启用 ccache（AOSP16 sbox 下 $HOME/.ccache 只读，默认关闭）'
         required: false
-        default: 'true'
+        default: 'false'
       build_target:
         description: 'Build target without the trailing "image": vendorboot / recovery / boot'
         required: false
         default: 'vendorboot'
 
+permissions:
+  contents: write   # 心跳步骤要把 build.log 进度推到 ci-progress 分支（runner 猝死时唯一证据）
+
 jobs:
   build:
     runs-on: ubuntu-22.04
-    timeout-minutes: 300
+    # AOSP16 全量树在 4C/16G runner 上：sync 15m + soong 分析/kati 48m + 编译 2h+
+    # 300 分钟会卡在编译末尾，给到 350（GitHub 单 job 上限 360）
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
 
@@ -75,8 +85,15 @@ jobs:
           done
           echo "need to install:${NEED:-（无，跳过 apt）}"
           if [ -n "$NEED" ]; then
-            sudo apt-get update -qq -o Acquire::Retries=3
-            DEBIAN_FRONTEND=noninteractive sudo apt-get install -yq --no-install-recommends $NEED
+            # apt-get update 实测在 runner 网络抖动时会卡 12-27 分钟（run #18 / #49620722045），
+            # 用 timeout 硬性封顶：失败也继续，因为镜像里 apt lists 通常还在，
+            # 真缺 host 工具会在 make 阶段以明确报错暴露（ALLOW_MISSING_DEPENDENCIES 兜底）。
+            timeout 90 sudo apt-get update -qq -o Acquire::Retries=1 \
+              -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 \
+              || echo "WARN: apt-get update 超时/失败，改用现有索引"
+            DEBIAN_FRONTEND=noninteractive timeout 300 \
+              sudo apt-get install -yq --no-install-recommends $NEED \
+              || echo "WARN: apt-get install 未完成，继续构建"
           fi
           bc --version | head -1
 
@@ -125,10 +142,21 @@ jobs:
           git config --global user.email "builder@local"
           repo init --depth=1 -u "${{ github.event.inputs.manifest_url }}" -b "${{ github.event.inputs.manifest_branch }}"
           ls .repo/manifests/
+          # 不再加任何本地 trim。理由（全部有 run 实证）：
+          #   OrangeFox 的 twrp-default.xml 自己就 remove 了 600 个项目，并在
+          #   remove-minimal.xml 里给出「删了安全」的白名单；再叠一层本地 trim 只会
+          #   删掉 OrangeFox 自己重新引入的 fork（例如它把 cts 换成自己的 fork，
+          #   本地再 remove-project path="cts" 就把这个 fork 删了）。
+          #   历史上被 trim 删出来的三个错误：
+          #     test/app_compat/csuite -> 定义模块类型 csuite_test（frameworks/base、art 在用）
+          #     test/vts              -> 定义 COMPATIBILITY_TESTCASES_OUT_vts/_tvts（main.mk:709）
+          #     tools/tradefederation -> main.mk:1976 dist-write-file 需要 trafefed 模块
+          #   真要缩小树，改的是内存与并发（见 Set swap space / Build 两步），不是源码树。
+          ls .repo/local_manifests 2>/dev/null || echo "(无本地 local_manifests，保持 OrangeFox 原树)"
 
       - name: Repo sync
         run: |
-          repo sync -j$(nproc --all) --force-sync --no-tags --optimized-fetch
+          repo sync -j8 --force-sync --no-tags --optimized-fetch
         working-directory: ${{ steps.pwd.outputs.workspace-folder }}
 
       - name: Detect release configs
@@ -184,10 +212,31 @@ jobs:
             "${RELEASE_CONFIG}"
         working-directory: ${{ steps.pwd.outputs.workspace-folder }}
 
-      - name: Set swap space
-        uses: pierotofy/set-swap-space@master
-        with:
-          swap-size-gb: 12
+      - name: Set swap space (zram 24G 优先 + 磁盘 4G 兜底)
+        # 关键判据：soong_build 分析期峰值 ~27GB（实测 run #49608648755：
+        #   17:42:43 14.6G/16G + swap 1.6G -> 17:46:43 swap 12.2/12.3G 打满 -> 17:47:08 exit 143）。
+        # 纯磁盘 swap（20G）能装下但把 soong 拖成磁盘速度：分析 48 分钟起，
+        # 而且 #15 仍然在 93 分钟被 OOM 打死（job log 全丢）。
+        # zram 是压缩内存盘（lz4hc 约 3:1），24GB 只用掉约 8GB 真实内存，
+        # 却提供 24GB 高速 swap —— 容量够 27GB 峰值，速度是磁盘的 5~10 倍。
+        run: |
+          free -m | head -3
+          sudo modprobe zram 2>&1 | head -2 || true
+          if [ -e /dev/zram0 ]; then
+            echo 24G | sudo tee /sys/block/zram0/disksize >/dev/null
+            echo lz4hc | sudo tee /sys/block/zram0/comp_algorithm >/dev/null 2>&1 \
+              || echo lz4 | sudo tee /sys/block/zram0/comp_algorithm >/dev/null 2>&1 || true
+            sudo mkswap /dev/zram0 >/dev/null && sudo swapon -p 100 /dev/zram0 && echo "zram0 已启用（优先级 100）"
+          else
+            echo "没有 /dev/zram0（内核无 zram），退回磁盘 swap"
+          fi
+          # 磁盘 swap 只留 4G 兜底：盘上要留给 AOSP 树 + out/（心跳里的 df 就是为这个加的）
+          sudo swapoff /swapfile 2>/dev/null || true
+          sudo rm -f /swapfile
+          sudo fallocate -l 4G /swapfile 2>/dev/null || sudo dd if=/dev/zero of=/swapfile bs=1M count=4096 status=none
+          sudo chmod 600 /swapfile && sudo mkswap /swapfile >/dev/null && sudo swapon -p 10 /swapfile
+          sudo sysctl -w vm.swappiness=100 vm.page-cluster=0 vm.vfs_cache_pressure=50 >/dev/null
+          swapon --show; free -m | head -3; df -h /
 
       - name: Disable foreign vendorsetup.sh (envsetup 会 source 它们)
         run: |
@@ -260,26 +309,35 @@ jobs:
           sudo systemctl mask systemd-oomd systemd-oomd.socket 2>/dev/null || true
 
           echo "=== 构建镜像（后台跑 + 每 30s 打印内存/进度心跳）==="
-          # ⚠ AOSP16 全量树（989 个项目）的 soong_build 分析阶段是内存怪兽：
-          #   实测（run #49600167087 的 partial log）峰值冲到 15GB RAM + 12GB swap 打满，
-          #   然后 runner 被 "shutdown signal"（OOM）杀掉。soong_build 是 Go 程序，
-          #   用 GOMEMLIMIT 逼它更积极 GC，用内存换时间，比让机器进 swap 风暴强。
-          export GOMEMLIMIT=10GiB
-          export GOGC=100
-          # 再加一块 zram（压缩内存盘）当高速溢出，避免 12GB 磁盘 swap 抖动
-          sudo modprobe zram 2>/dev/null || true
-          if [ -b /dev/zram0 ]; then
-            echo 4G | sudo tee /sys/block/zram0/disksize >/dev/null 2>&1 || true
-            sudo mkswap /dev/zram0 >/dev/null 2>&1 && sudo swapon -p 100 /dev/zram0 && echo "zram0 已启用" || true
-          fi
-          JOBS=2
+          # zram / 磁盘 swap 已在 "Set swap space" 步设置好，这里只核一遍。
+          echo "--- 总内存/swap"; free -m | head -3; swapon --show
+          JOBS=$(nproc --all)
+          echo "JOBS=$JOBS"
+          HB=0
+          PHASE="soong-analysis"
+          letf "phase=$PHASE (soong_build 分析/kati；out/soong/build.ninja 出现后转入 ninja)"
           make -j$JOBS ${{ github.event.inputs.build_target }}image > build.log 2>&1 &
           MPID=$!
           while kill -0 $MPID 2>/dev/null; do
             sleep 30
             kill -0 $MPID 2>/dev/null || break
-            letf "mem $(free -m | awk '/^Mem:/{print $3"M/"$2"M"}') swap $(free -m | awk '/^Swap:/{print $3"M/"$2"M"}') | log $(wc -l < build.log) 行 | $(ps -eo rss,comm --sort=-rss --no-headers | head -1 | awk '{printf "top=%s(%dM)",$2,$1/1024}')"
-            letf "  > $(tail -1 build.log | cut -c1-160)"
+            # 阶段判定：ninja 真开始编译后，build.log 里会出现 "Starting ninja" / 目标计数行。
+            if [ "$PHASE" = "soong-analysis" ] && grep -qE 'ninja: Entering|Starting ninja|^\[?[0-9]+/[0-9]+\]' build.log 2>/dev/null; then
+              PHASE="ninja-compile"; letf "phase=$PHASE (分析阶段结束，开始真编译)"
+            fi
+            LINE="$(date -u +%H:%M:%S) [$PHASE] mem $(free -m | awk '/^Mem:/{print $3"M/"$2"M"}') swap $(free -m | awk '/^Swap:/{print $3"M/"$2"M"}') disk $(df -h / | awk 'NR==2{print $3"/"$2}') | log $(wc -l < build.log) lines | $(ps -eo rss,comm --sort=-rss --no-headers | head -1 | awk '{printf "top=%s(%dM)",$2,$1/1024}')"
+            echo "$LINE" | tee -a /tmp/progress.txt
+            echo "  > $(tail -1 build.log | cut -c1-200)" | tee -a /tmp/progress.txt
+            # 每 10 次心跳（5 分钟）把进度推到 ci-progress 分支：
+            # runner 被 OOM/磁盘打死时，job log 会整段丢失（run #49669035343 就是这样），
+            # 只有分支上的进度能留下现场。
+            HB=$((HB+1))
+            if [ $((HB % 10)) -eq 0 ]; then
+              mkdir -p /tmp/cip && cp /tmp/progress.txt /tmp/cip/progress.txt
+              ( cd /tmp/cip && git init -q 2>/dev/null; git add progress.txt 2>/dev/null;
+                git -c user.name=ci -c user.email=ci@local commit -q -m "ci progress $(date -u +%H:%M:%S)" 2>/dev/null;
+                git push -q --force "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" HEAD:ci-progress 2>&1 | tail -2 && echo "  (progress pushed)" || echo "  (progress push failed)" )
+            fi
           done
           wait $MPID; RC=$?
           letf "make rc=$RC"
