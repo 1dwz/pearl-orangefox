@@ -432,42 +432,51 @@ jobs:
           # linker64 x2 1.19MB、libc.so x2 0.48MB、adbd 0.29MB。
           # 本地按 lz4 -l -12 --favor-decSpeed 复算：ramdisk 67806076 -> 66359571，
           # 镜像 68145152 -> 66695168（余 404KB）。零功能损失，只掉符号表。
+          #
+          # run #23（49783383107）教训：只 strip out/ 下的 staging 只省了 483KB（还差 553KB）——
+          # 因为 recovery/root 会在打包阶段被 `recovery_intermediates/ramdisk_files-timestamp`
+          # 从**设备树**重拷一遍，arec 又变回没 strip 的 2454384 字节（解包 run #23 镜像逐条对比确认）。
+          # 所以设备树 source（${{ github.event.inputs.device_path }}）必须一起 strip。
           VIMG=out/target/product/$DEV/vendor_boot.img
-          if [ -f "$VIMG" ] && [ "$(stat -c %s "$VIMG")" -gt 67108864 ]; then
-            letf "shrink: $(stat -c %s "$VIMG") > 64MiB，开始 strip 调试符号"
+          for ROUND in 1 2; do
+            [ -f "$VIMG" ] || break
+            SZ=$(stat -c %s "$VIMG")
+            [ "$SZ" -le 67108864 ] && break
+            letf "shrink(round $ROUND): $SZ > 64MiB，开始 strip 调试符号"
             STRIP=$(find prebuilts/clang/host/linux-x86 -maxdepth 3 \( -type f -o -type l \) -name llvm-strip 2>/dev/null | sort | tail -1)
             if [ -z "$STRIP" ] || [ ! -x "$STRIP" ]; then STRIP=$(command -v llvm-strip || true); fi
             if [ -z "$STRIP" ]; then
-              echo "FAIL: 树里找不到 llvm-strip，无法缩小 vendor ramdisk"
-            else
-              echo "strip 工具: $STRIP  [$("$STRIP" --version 2>&1 | head -1)]"
-              CHANGED=0; SAVED=0
-              while IFS= read -r f; do
-                case "$f" in *.ko) continue ;; esac
-                # 只动 ELF：magic 7f 45 4c 46
-                [ "$(head -c 4 "$f" | od -An -tx1 | tr -d ' \n')" = "7f454c46" ] || continue
-                B=$(stat -c %s "$f")
-                "$STRIP" --strip-unneeded "$f" 2>/dev/null || { echo "  skip(strip 失败) $f"; continue; }
-                A=$(stat -c %s "$f")
-                if [ "$A" -lt "$B" ]; then
-                  CHANGED=$((CHANGED+1)); SAVED=$((SAVED+B-A))
-                  echo "  -$((B-A)) bytes (${B} -> ${A}) $f"
-                fi
-              done < <(find out/target/product/$DEV/recovery/root out/target/product/$DEV/vendor_ramdisk out/target/product/$DEV/root -type f 2>/dev/null)
-              echo "strip 完成: ${CHANGED} 个文件，raw 共省 ${SAVED} bytes"
-              # 只删打包中间产物 + 镜像，让 make 重跑 mkbootfs/lz4/mkbootimg；编译产物一个不碰。
-              rm -f out/target/product/$DEV/obj/PACKAGING/vendor_boot_intermediates/vendor_ramdisk.cpio* "$VIMG"
-              letf "重新打包 ${{ github.event.inputs.build_target }}image"
-              make -j$JOBS ${{ github.event.inputs.build_target }}image 2>&1 | tail -40
-              echo "重打包 rc=${PIPESTATUS[0]}"
-              if [ -f "$VIMG" ]; then
-                NSZ=$(stat -c %s "$VIMG")
-                echo "NEW SIZE: ${NSZ} bytes (limit 67108864, 余 $((67108864-NSZ)) bytes)"
-              else
-                echo "FAIL: 重打包后没有 $VIMG"
-              fi
+              echo "FAIL: 树里找不到 llvm-strip，无法缩小 vendor ramdisk"; break
             fi
-          fi
+            echo "strip 工具: $STRIP  [$("$STRIP" --version 2>&1 | head -1)]"
+            CHANGED=0; SAVED=0
+            while IFS= read -r f; do
+              case "$f" in *.ko) continue ;; esac
+              # 只动 ELF：magic 7f 45 4c 46
+              [ "$(head -c 4 "$f" | od -An -tx1 | tr -d ' \n')" = "7f454c46" ] || continue
+              B=$(stat -c %s "$f")
+              "$STRIP" --strip-unneeded "$f" 2>/dev/null || { echo "  skip(strip 失败) $f"; continue; }
+              A=$(stat -c %s "$f")
+              if [ "$A" -lt "$B" ]; then
+                CHANGED=$((CHANGED+1)); SAVED=$((SAVED+B-A))
+                echo "  -$((B-A)) bytes (${B} -> ${A}) $f"
+              fi
+            done < <(find out/target/product/$DEV/recovery/root out/target/product/$DEV/vendor_ramdisk out/target/product/$DEV/root \
+                            ${{ github.event.inputs.device_path }} -type f 2>/dev/null)
+            echo "strip 完成: ${CHANGED} 个文件，raw 共省 ${SAVED} bytes"
+            # 只删打包中间产物 + 镜像，让 make 重跑 mkbootfs/lz4/mkbootimg；编译产物一个不碰。
+            rm -f out/target/product/$DEV/obj/PACKAGING/vendor_boot_intermediates/vendor_ramdisk.cpio* \
+                  out/target/product/$DEV/ramdisk-recovery.img "$VIMG"
+            letf "重新打包 ${{ github.event.inputs.build_target }}image"
+            make -j$JOBS ${{ github.event.inputs.build_target }}image 2>&1 | tail -40
+            echo "重打包 rc=${PIPESTATUS[0]}"
+            if [ -f "$VIMG" ]; then
+              NSZ=$(stat -c %s "$VIMG")
+              echo "NEW SIZE: ${NSZ} bytes (limit 67108864, 余 $((67108864-NSZ)) bytes)"
+            else
+              echo "FAIL: 重打包后没有 $VIMG"
+            fi
+          done
           echo "=== Phase 3: outputs ==="
           find out/target/product/$DEV -maxdepth 2 \( -name '*.img' -o -name '*.zip' \) 2>/dev/null | sort
           IMG=$(find out/target/product/$DEV -maxdepth 1 -name '*.img' -size +1M 2>/dev/null | head -1)
