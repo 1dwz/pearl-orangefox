@@ -374,7 +374,10 @@ jobs:
           LOW=0
           PHASE="soong-analysis"
           letf "phase=$PHASE (soong_build 分析/kati；out/soong/build.ninja 出现后转入 ninja)"
-          make -j$JOBS ${{ github.event.inputs.build_target }}image > build.log 2>&1 &
+          # -k（keep-going）：一个 target 链接失败时继续编其余 target，
+          # 这样一轮能拿到**全部**剩下的链接错误，而不是每 95 分钟只买到一条。
+          # soong 会把 -k 透传给 ninja（-k 0 = 不因错误停止）。
+          make -k -j$JOBS ${{ github.event.inputs.build_target }}image > build.log 2>&1 &
           MPID=$!
           while kill -0 $MPID 2>/dev/null; do
             sleep 30
@@ -415,6 +418,9 @@ jobs:
           letf "make rc=$RC"
           echo "=== build.log 尾部 ==="
           tail -150 build.log
+          echo "=== 失败清单（-k 下可能有多条）==="
+          grep -E '^FAILED: |^ld\.lld: error: undefined symbol: ' build.log | sed 's/\/home\/runner\/work\/[^ ]*\/workspace\///' | head -40 || true
+          echo "FAILED 目标数: $(grep -c '^FAILED: ' build.log 2>/dev/null || echo 0)"
           echo "=== Phase 3: outputs ==="
           find out/target/product/$DEV -maxdepth 2 \( -name '*.img' -o -name '*.zip' \) 2>/dev/null | sort
           IMG=$(find out/target/product/$DEV -maxdepth 1 -name '*.img' -size +1M 2>/dev/null | head -1)

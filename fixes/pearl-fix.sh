@@ -133,4 +133,16 @@ if [ -f "$AP" ]; then
     echo "+++ AndroidProducts.mk 追加 COMMON_LUNCH_CHOICES（$MKNAME-$RELEASE-*）"
   fi
 fi
+# ---------- 8) AOSP 16: bootctrl HAL 缺 libbase（run #20 实测链接失败，96% 处炸）----------
+# ninja 到 29961/30890 时链接 //device/xiaomi/pearl/bootctrl:android.hardware.boot@1.2-mtkimpl 报：
+#   ld.lld: error: undefined symbol: _ZN7android4base14GetIntPropertyIiEE...  (以及 StringPrintf/
+#   Join/Basename/WriteFully/ReadFully/HexString)
+# 原因：该模块 static_libs 只有 ["libboot_control","libfstab"]，而这两个静态库引用的 libbase
+#       在 Android 16 下不再传递到最终链接。设备树里另两个模块（libinit_pearl、
+#       mtk_plpath_utils）都已显式写了 libbase，只有 bootctrl 漏了。
+# 为何静态链：该模块 recovery_available，被 recovery 的 bootctl 用；静态链让 .so 自包含，
+#             不依赖 libbase.so 出现在 recovery ramdisk 上。
+# 幂等 + 回读校验（不看退出码，看文件内容）在 python 里；失败就 exit，不产出坏的中间树。
+python3 "$FIXES/fix-bootctrl-libbase.py" "$TREE" || { echo "FATAL: bootctrl libbase 补丁未落盘"; exit 1; }
+
 echo "=== pearl-fix 完成"
