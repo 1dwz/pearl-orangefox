@@ -116,3 +116,80 @@ jobs:
           python3 /tmp/hog.py; echo "hog rc=$?"
           echo "===== 收尾统计"
           free -m; swapon --show; grep -iE '^(swap|zswap)' /proc/meminfo
+
+      - name: 5. zpool / compressor 矩阵（zbud 只有 2:1，zsmalloc 能否用）
+        run: |
+          set +e
+          echo "##### 逐个试 zpool"
+          for z in zsmalloc zbud z3fold; do
+            if echo "$z" | sudo tee /sys/module/zswap/parameters/zpool >/dev/null 2>&1; then
+              now=$(cat /sys/module/zswap/parameters/zpool)
+              [ "$now" = "$z" ] && echo "zpool=$z  ACCEPTED" || echo "zpool=$z  rejected (now=$now)"
+            else
+              echo "zpool=$z  write failed"
+            fi
+          done
+          echo "##### 逐个试 compressor"
+          for c in lz4hc lz4 zstd deflate lzo; do
+            if echo "$c" | sudo tee /sys/module/zswap/parameters/compressor >/dev/null 2>&1; then
+              now=$(cat /sys/module/zswap/parameters/compressor)
+              [ "$now" = "$c" ] && echo "compressor=$c  ACCEPTED" || echo "compressor=$c  rejected (now=$now)"
+            fi
+          done
+          echo "##### 选定：zsmalloc + lz4hc(回退 lz4)"
+          for c in lz4hc lz4 deflate lzo; do
+            echo "$c" | sudo tee /sys/module/zswap/parameters/compressor >/dev/null 2>&1
+            [ "$(cat /sys/module/zswap/parameters/compressor)" = "$c" ] && { echo "final compressor=$c"; break; }
+          done
+          echo zsmalloc | sudo tee /sys/module/zswap/parameters/zpool >/dev/null 2>&1
+          echo "final zpool=$(cat /sys/module/zswap/parameters/zpool) compressor=$(cat /sys/module/zswap/parameters/compressor)"
+
+      - name: 6. zram 能不能用 apt 装回来（linux-modules-extra）
+        run: |
+          set +e
+          K=$(uname -r)
+          echo "##### 候选包"; apt-cache policy "linux-modules-extra-$K" 2>&1 | head -8
+          echo "##### dry-run 装"
+          timeout 120 sudo apt-get install -s -y "linux-modules-extra-$K" 2>&1 | tail -8; echo "dry-run rc=$?"
+          echo "##### 真装（120s 上限）"
+          timeout 120 sudo apt-get install -y -q --no-install-recommends "linux-modules-extra-$K" 2>&1 | tail -6; echo "install rc=$?"
+          sudo depmod -a 2>/dev/null
+          sudo modprobe zram; echo "modprobe zram rc=$?"
+          ls -l /dev/zram0 2>/dev/null || echo "仍然无 /dev/zram0"
+
+      - name: 7. 用 zsmalloc 再测一次容量上限（目标 27G）
+        run: |
+          set +e
+          sudo swapoff /swapfile 2>/dev/null || true; sudo rm -f /swapfile
+          echo 16G | sudo fallocate -l 16G /swapfile 2>/dev/null || sudo dd if=/dev/zero of=/swapfile bs=1M count=16384 status=none
+          sudo chmod 600 /swapfile && sudo mkswap /swapfile >/dev/null && sudo swapon -p 10 /swapfile
+          echo 45 | sudo tee /sys/module/zswap/parameters/max_pool_percent >/dev/null
+          echo 1 | sudo tee /sys/module/zswap/parameters/enabled >/dev/null
+          sudo sysctl -w vm.swappiness=150 vm.page-cluster=0 vm.vfs_cache_pressure=50 vm.min_free_kbytes=1572864 >/dev/null
+          echo "zpool=$(cat /sys/module/zswap/parameters/zpool) compressor=$(cat /sys/module/zswap/parameters/compressor) pool=$(cat /sys/module/zswap/parameters/max_pool_percent)% min_free=$(cat /proc/sys/vm/min_free_kbytes)"
+          free -m; swapon --show; df -h /
+          cat > /tmp/hog2.py <<'PY'
+          import time, sys
+          N = 30 * 1024; CH = 128
+          blocks = []; t0 = time.time()
+          def mi():
+              d = {}
+              for l in open('/proc/meminfo'):
+                  k, v = l.split(':')
+                  d[k] = v.strip()
+              return d
+          try:
+              for i in range(N // CH):
+                  b = bytearray(CH * 1024 * 1024)
+                  b[::4096] = b'\x01' * (len(b) // 4096)   # 每页写 1 字节（好压缩，模拟极端）
+                  blocks.append(b)
+                  mb = (i + 1) * CH
+                  m = mi()
+                  print(f"{time.time()-t0:6.1f}s alloc={mb:6d}MB MemFree={m['MemFree']:>10s} SwapFree={m['SwapFree']:>10s} "
+                        f"Zswap={m['Zswap']:>10s} Zswapped={m['Zswapped']:>10s}", flush=True)
+          except MemoryError:
+              print("MemoryError at", (i+1)*CH, "MB"); sys.exit(3)
+          print(f"OK 存活到最后：{N}MB，用时 {time.time()-t0:.1f}s")
+          PY
+          timeout 300 python3 /tmp/hog2.py; echo "hog2 rc=$?"
+          free -m; grep -iE '^(swap|zswap)' /proc/meminfo
