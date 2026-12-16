@@ -52,6 +52,13 @@ on:
 permissions:
   contents: write   # 心跳步骤要把 build.log 进度推到 ci-progress 分支（runner 猝死时唯一证据）
 
+concurrency:
+  # 手点两次 / API 两次 dispatch 不再并行：同一 ref 只保留最新一次，旧的一律取消。
+  # 实测教训：2026-12-16 一天 17 次 run 里有多次是两个 3 小时的 job 同时在 sync 同一棵
+  # 50 GB 的树，把彼此的 sync 从 27 分钟拖到 43 分钟。
+  group: build-orangefox-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-22.04
