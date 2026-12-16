@@ -38,3 +38,23 @@
   > [ 99% 130/131] cp /home/runner/work/pearl-orangefox/pearl-orangefox/workspace/out/host/linux-x86/bin/soong_build
 13:20:06 [soong-analysis] mem 13631M/15988M swap 23657M/32767M disk 117G/146G | log 161 lines | top=soong_build(8147M)
   > [ 99% 130/131] cp /home/runner/work/pearl-orangefox/pearl-orangefox/workspace/out/host/linux-x86/bin/soong_build
+13:20:37 [soong-analysis] mem 13453M/15988M swap 23414M/32767M disk 118G/146G | log 161 lines | top=soong_build(8124M)
+  > [ 99% 130/131] cp /home/runner/work/pearl-orangefox/pearl-orangefox/workspace/out/host/linux-x86/bin/soong_build
+13:21:07 [soong-analysis] mem 13674M/15988M swap 22421M/32767M disk 118G/146G | log 161 lines | top=soong_build(8896M)
+  > [ 99% 130/131] cp /home/runner/work/pearl-orangefox/pearl-orangefox/workspace/out/host/linux-x86/bin/soong_build
+13:21:38 [soong-analysis] mem 13595M/15988M swap 21191M/32767M disk 118G/146G | log 161 lines | top=soong_build(8718M)
+  > [ 99% 130/131] cp /home/runner/work/pearl-orangefox/pearl-orangefox/workspace/out/host/linux-x86/bin/soong_build
+13:22:08 [soong-analysis] mem 13573M/15988M swap 20467M/32767M disk 120G/146G | log 161 lines | top=soong_build(9004M)
+  > [ 99% 130/131] cp /home/runner/work/pearl-orangefox/pearl-orangefox/workspace/out/host/linux-x86/bin/soong_build
+13:22:38 [soong-analysis] mem 13485M/15988M swap 20998M/32767M disk 121G/146G | log 161 lines | top=soong_build(8895M)
+  > [ 99% 130/131] cp /home/runner/work/pearl-orangefox/pearl-orangefox/workspace/out/host/linux-x86/bin/soong_build
+13:23:08 [soong-analysis] mem 5436M/15988M swap 298M/32767M disk 121G/146G | log 175 lines | top=ckati(3518M)
+  > [ 91% 133/145] including /home/runner/work/pearl-orangefox/pearl-orangefox/workspace/out/soong/installs-twrp_pearl.mk ...
+13:23:38 [soong-analysis] mem 9238M/15988M swap 280M/32767M disk 121G/146G | log 186 lines | top=ckati(7367M)
+  > [ 98% 143/145] including /home/runner/work/pearl-orangefox/pearl-orangefox/workspace/out/soong/late-twrp_pearl.mk ...
+13:24:08 [soong-analysis] mem 11891M/15988M swap 267M/32767M disk 121G/146G | log 197 lines | top=ckati(11190M)
+  > build/make/core/tasks/tools/compatibility.mk:75: warning: /home/runner/work/pearl-orangefox/pearl-orangefox/workspace/out/host/linux-x86/bin/test-utils-script has no license metadata
+13:24:38 [ninja-compile] mem 3357M/15988M swap 258M/32767M disk 123G/146G | log 203 lines | top=ninja(6177M)
+  > Starting ninja...
+13:25:08 [ninja-compile] mem 7159M/15988M swap 256M/32767M disk 123G/146G | log 295 lines | top=ninja(5710M)
+  > [  0% 240/30890] //external/icu/icu4c/source/common:libicuuc clang++ simpleformatter.cpp [linux_glibc] (priority: 74)
