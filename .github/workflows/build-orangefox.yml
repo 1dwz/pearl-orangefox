@@ -49,6 +49,9 @@ on:
         required: false
         default: 'vendorboot'
 
+permissions:
+  contents: write   # 心跳步骤要把 build.log 进度推到 ci-progress 分支（runner 猝死时唯一证据）
+
 jobs:
   build:
     runs-on: ubuntu-22.04
@@ -215,8 +218,8 @@ jobs:
         uses: pierotofy/set-swap-space@master
         with:
           # 12GB 时 soong_build 把 swap 打满（12.2/12.3GB）后 runner 被 OOM 杀（见 run #49608648755）；
-          # 16GB RAM + 28GB swap = 44GB，足够容纳全量树分析期 ~27GB 的峰值
-          swap-size-gb: 28
+          # 16GB RAM + 20GB swap = 36GB，足够容纳全量树分析期 ~27GB 的峰值
+          swap-size-gb: 20
 
       - name: Disable foreign vendorsetup.sh (envsetup 会 source 它们)
         run: |
@@ -292,7 +295,7 @@ jobs:
           # ⚠ AOSP16 全量树的 soong_build 分析阶段是内存怪兽：实测峰值 ~27GB
           #   （15GB RAM + 12GB swap 全满，然后 runner 被 OOM 杀掉，exit 143）。
           #   GOMEMLIMIT=10GiB 实测压不住（live heap 就 >10GB，只是徒增 GC，run #49608648755），
-          #   所以改成：swap 加到 24GB（16GB RAM + 28GB swap = 44GB 上限）+ 编译并发拉满 nproc。
+          #   所以改成：swap 加到 24GB（16GB RAM + 20GB swap = 36GB 上限）+ 编译并发拉满 nproc。
           sudo modprobe zram 2>&1 | head -2 || true
           if [ -e /dev/zram0 ]; then
             echo 4G | sudo tee /sys/block/zram0/disksize >/dev/null 2>&1 || true
@@ -303,13 +306,25 @@ jobs:
           echo "--- 总内存/swap"; free -m | head -3; swapon --show
           JOBS=$(nproc --all)
           echo "JOBS=$JOBS"
+          HB=0
           make -j$JOBS ${{ github.event.inputs.build_target }}image > build.log 2>&1 &
           MPID=$!
           while kill -0 $MPID 2>/dev/null; do
             sleep 30
             kill -0 $MPID 2>/dev/null || break
-            letf "mem $(free -m | awk '/^Mem:/{print $3"M/"$2"M"}') swap $(free -m | awk '/^Swap:/{print $3"M/"$2"M"}') | log $(wc -l < build.log) 行 | $(ps -eo rss,comm --sort=-rss --no-headers | head -1 | awk '{printf "top=%s(%dM)",$2,$1/1024}')"
-            letf "  > $(tail -1 build.log | cut -c1-160)"
+            LINE="$(date -u +%H:%M:%S) mem $(free -m | awk '/^Mem:/{print $3"M/"$2"M"}') swap $(free -m | awk '/^Swap:/{print $3"M/"$2"M"}') disk $(df -h / | awk 'NR==2{print $3"/"$2}') | log $(wc -l < build.log) lines | $(ps -eo rss,comm --sort=-rss --no-headers | head -1 | awk '{printf "top=%s(%dM)",$2,$1/1024}')"
+            echo "$LINE" | tee -a /tmp/progress.txt
+            echo "  > $(tail -1 build.log | cut -c1-200)" | tee -a /tmp/progress.txt
+            # 每 10 次心跳（5 分钟）把进度推到 ci-progress 分支：
+            # runner 被 OOM/磁盘打死时，job log 会整段丢失（run #49669035343 就是这样），
+            # 只有分支上的进度能留下现场。
+            HB=$((HB+1))
+            if [ $((HB % 10)) -eq 0 ]; then
+              mkdir -p /tmp/cip && cp /tmp/progress.txt /tmp/cip/progress.txt
+              ( cd /tmp/cip && git init -q 2>/dev/null; git add progress.txt 2>/dev/null;
+                git -c user.name=ci -c user.email=ci@local commit -q -m "ci progress $(date -u +%H:%M:%S)" 2>/dev/null;
+                git push -q --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:ci-progress 2>/dev/null && echo "  (progress pushed)" || echo "  (progress push failed)" )
+            fi
           done
           wait $MPID; RC=$?
           letf "make rc=$RC"
