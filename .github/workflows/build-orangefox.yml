@@ -212,6 +212,18 @@ jobs:
             "${RELEASE_CONFIG}"
         working-directory: ${{ steps.pwd.outputs.workspace-folder }}
 
+      - name: Preflight audit (静态闸门，不跑 make)
+        # 把「sync 27 分钟 + soong 分析 40 分钟之后才蹦出来的错」压到 30 秒内。
+        # 检查项的判据全部来自 OrangeFox build/make 源码（见 scripts/preflight-audit.py 头部），
+        # 不是靠编译错误反推：K1 kati 致命依赖 / K2 device tree inherit 目标 / K3 可 lunch 的
+        # release config / S1 规模与磁盘。任一项 FATAL 就 exit 1，本步不跑 make。
+        run: |
+          python3 "${GITHUB_WORKSPACE}/scripts/preflight-audit.py" . \
+            --device "${{ github.event.inputs.device_name }}" \
+            --device-path "${{ github.event.inputs.device_path }}" \
+            --json preflight.json
+        working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+
       - name: Set swap space (zram 24G 优先 + 磁盘 4G 兜底)
         # 关键判据：soong_build 分析期峰值 ~27GB（实测 run #49608648755：
         #   17:42:43 14.6G/16G + swap 1.6G -> 17:46:43 swap 12.2/12.3G 打满 -> 17:47:08 exit 143）。
@@ -399,6 +411,7 @@ jobs:
           path: |
             workspace/build.log
             workspace/lunch.log
+            workspace/preflight.json
           if-no-files-found: warn
 
       - name: Upload images
