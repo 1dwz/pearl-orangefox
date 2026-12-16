@@ -8,3 +8,4 @@
 *.bp    text eol=lf
 *.rc    text eol=lf
 fixes/arec binary
+*.py    text eol=lf
